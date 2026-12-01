@@ -1,0 +1,29 @@
+# Build and IDE state
+.gradle/
+.kotlin/
+build/
+local.properties
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Local credentials and signing material
+*.local.json
+.env
+.env.*
+keystore.properties
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+
+# Release outputs and separately downloaded dependencies
+/dotplayer-kmp/artifacts/
+/dotplayer-kmp/desktopApp/app-resources/windows-x64/libvlc/
+/vlc/
+*.apk
+*.apk.idsig
+*.aab

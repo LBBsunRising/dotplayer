@@ -1,0 +1,125 @@
+# dotplayer
+
+dotplayer 是面向 Windows 和 Android 的本地影音播放器。选定影音库后，应用扫描文件夹里的电影和剧集，可以从 TMDB 获取海报、简介、评分、导演和演员信息。两端使用 Kotlin Multiplatform、Compose Multiplatform 和 libVLC。
+
+[下载 v1.3.0](https://github.com/LBBsunRising/dotplayer/releases/tag/v1.3.0) · [Windows 首页预览](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-windows-home.png) · [Android 首页预览](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-android-home.png)
+
+## 下载与安装
+
+| 平台 | 选择 | 下载 |
+| --- | --- | --- |
+| Windows x64 | 安装版 | [EXE](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-windows-x64.exe) |
+| Windows x64 | 便携版 | [ZIP](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-windows-x64.zip) |
+| Android | ARM64 手机和平板 | [ARM64 APK](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-android-arm64.apk) |
+| Android | x86_64 模拟器 | [x86_64 APK](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-android-x86_64.apk) |
+| Android | 发行方签名和上架 | [未签名 AAB](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-android-unsigned.aab) |
+
+**Windows** 运行 EXE 安装，或完整解压 ZIP 后运行其中的 `dotplayer.exe`。便携包包含 Java 运行时和 libVLC。EXE 安装程序未做 Authenticode 签名，可先通过发布页的校验文件核对下载内容。
+
+**Android** 需要 Android 7.0（API 24）或更新版本。vivo X100 Ultra 等 ARM64 设备选择 ARM64 APK，打开 APK 并按系统提示授予安装权限。发布页的 APK 使用测试签名。覆盖安装要求与已装应用的签名相同，卸载旧版会清除该应用的数据。
+
+可用 PowerShell 计算下载文件的 SHA-256，与发布页记录比对。 [SHA256SUMS.txt](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/SHA256SUMS.txt)
+
+~~~powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath '.\dotplayer-1.3.0-windows-x64.zip'
+~~~
+
+## 建立影音库
+
+1. 打开首页的「影音墙」，点击「选择影音库」，选中存放电影和剧集的目录。Android 会弹出系统授权界面。
+2. 扫描完成后，可从首页浏览「继续观看」「收藏」「电影」和「剧集」，或在「全部媒体」中查看和搜索。进入影片详情可播放电影或选择具体分集。
+3. 增删文件后点「重新扫描」。点影音墙标题下的目录名称可以更换影音库。
+
+文件名可包含片名、年份和 IMDb ID。剧集可用 `S01E02`、`1x02`、`第 2 集`，或按 `Season 01/02.mp4` 组织。以下目录可选为一个影音库。
+
+~~~text
+影音库/
+├── Inception (2010) [tt1375666].mkv
+└── Breaking Bad/
+    └── Season 01/
+        ├── Breaking Bad.S01E01.mkv
+        └── Breaking Bad.S01E02.mkv
+~~~
+
+## 配置 TMDB 海报和演职员资料
+
+1. 登录 TMDB，在账户设置的「API」中申请凭据，复制 **API Read Access Token**。 [TMDB 账户设置](https://www.themoviedb.org/settings/api) · [TMDB 应用认证说明](https://developer.themoviedb.org/docs/authentication-application)
+2. 在 Android 打开「设置 → TMDB 影片资料」，在 Windows 打开「设置 → 配置 TMDB」。粘贴令牌并保存。也可用该页面的「导入默认配置」选择自己创建的 JSON 文件。
+3. 返回影音墙重新扫描。发现匹配错误或同名影片时，打开影片详情，填入 IMDb ID（例如 `tt1375666`）或 IMDb 影片链接，再点「按 IMDb ID 匹配」。
+
+导入用 JSON 包含以下字段，把示例文字替换成自己的令牌。令牌在应用中明文显示，配置文件应保存在自己的设备上。
+
+~~~json
+{"tmdbReadAccessToken": "在这里填写你自己的 TMDB API Read Access Token"}
+~~~
+
+Windows 还可在启动前通过环境变量 `DOTPLAYER_TMDB_CONFIG` 指定 JSON 路径，或将其保存为 `%LOCALAPPDATA%\dotplayer\dotplayer-tmdb.local.json`。可在设置中停用联网匹配。本地文件扫描和播放可以离线使用。启用联网匹配时，dotplayer 会把用于搜索的片名、年份或 IMDb ID 提交给 TMDB，并从 TMDB 取得图片和资料。
+
+## 播放与管理
+
+| 任务 | 操作 |
+| --- | --- |
+| 打开单个文件 | 首页点「打开文件」。支持直接打开常见视频和音频文件 |
+| 播放临时队列 | Windows 文件选择器支持一次选择多个文件，应用按队列播放 |
+| 继续上次播放 | 在首页「继续观看」点影片或分集，回到已保存的位置 |
+| 字幕和音轨 | 在播放选项中切换内嵌字幕或音轨、加载外挂字幕和调整字幕延迟 |
+| 选择倍速 | 在播放选项中选择倍速，Windows 也可在设置中调整默认倍速 |
+| 播放网络流 | 点「打开网络流」，输入 HTTP(S)、RTSP 或 RTMP 媒体地址 |
+| 播放 ISO | 用「打开文件」选择未加密的 DVD-Video 或蓝光 ISO，直接播放视频标题 |
+
+播放键在播放中切换为暂停图标。Windows 可按 `Space` 播放／暂停、`F11` 切换全屏、`Esc` 退出全屏，也可把媒体文件路径作为启动参数。Windows 当前的视频输出最高为 1920 × 1080。
+
+### 常见问题
+
+- **有文件，影音墙显示为空**。确认选中的是媒体所在目录，并在 Android 的系统选择器中授予访问权限。目录重新挂载或移动后，可重新选择再扫描。
+- **只有文件名，没有海报**。检查网络和 TMDB 读取令牌，确认联网匹配已启用。整理文件名中的片名和年份，或在详情中手动指定 IMDb ID。
+- **Android 提示无法安装**。确认 APK 架构、Android 版本和已有版本的签名。桌面浏览器或文件管理器发起安装时，系统可能要求为这个来源开启安装权限。
+- **Windows 便携版启动失败**。把 ZIP 完整解压到同一目录后运行其中的 EXE，保留同目录的 `app/` 和 `runtime/`。
+- **ISO 无法播放**。确认镜像包含未加密的 DVD-Video 或蓝光视频内容。
+
+## 源码结构
+
+| 路径 | 用途 |
+| --- | --- |
+| [dotplayer-kmp/desktopApp/](dotplayer-kmp/desktopApp/) | Windows 入口、文件选择器、影音库和 libVLC 绑定 |
+| [dotplayer-kmp/androidApp/](dotplayer-kmp/androidApp/) | Android 构建模块与跨平台界面接入 |
+| [dotplayer/app/](dotplayer/app/) | Android 播放器、系统权限、媒体库、数据库结构和资源 |
+| [dotplayer-kmp/shared/](dotplayer-kmp/shared/) | Compose 影音墙、详情、界面状态与资源 |
+| [dotplayer/app/src/main/java/com/dotplayer/catalog/](dotplayer/app/src/main/java/com/dotplayer/catalog/) | 两端共用的影片命名规则、剧集归组和 TMDB 查询 |
+| [design/icons/](design/icons/) | 图标源图 |
+
+## 从源码构建
+
+准备 JDK 21。构建 Android 还需 Android SDK Platform 37.1 与 Build Tools，可在 Android Studio 的 SDK Manager 安装。为终端设置 `JAVA_HOME`，并将 `ANDROID_HOME` 指向 SDK 目录。第一次构建需要下载 Gradle 和项目依赖。
+
+~~~powershell
+git clone https://github.com/LBBsunRising/dotplayer.git
+Set-Location .\dotplayer\dotplayer-kmp
+~~~
+
+### Android
+
+~~~powershell
+.\gradlew.bat :androidApp:assembleDebug :androidApp:lintDebug
+.\gradlew.bat :androidApp:bundleRelease
+~~~
+
+APK 输出在 `androidApp/build/outputs/apk/debug/`，AAB 输出在 `androidApp/build/outputs/bundle/release/`。正式发行时用自己的签名配置签署安装包或 App Bundle。
+
+### Windows x64
+
+1. 解压 VideoLAN 的 `vlc-3.0.24-win64.zip`，在 `dotplayer-kmp/desktopApp/app-resources/windows-x64/libvlc/` 下放入同一套发布包中的 `libvlc.dll`、`libvlccore.dll`、完整 `plugins/`，以及 `COPYING.txt`、`README.txt`、`THANKS.txt`。 [VideoLAN Windows x64 发布包](https://download.videolan.org/pub/videolan/vlc/3.0.24/win64/)
+2. 在 `dotplayer-kmp/` 下运行以下命令。生成 EXE 安装程序需要 Windows 上的 WiX Toolset 3.x（`candle.exe` 和 `light.exe`）。 [JDK 21 打包说明](https://docs.oracle.com/en/java/javase/21/jpackage/packaging-overview.html)
+
+~~~powershell
+.\gradlew.bat :desktopApp:createDistributable
+.\gradlew.bat :desktopApp:packageExe
+~~~
+
+运行 `desktopApp/build/compose/binaries/main/app/dotplayer/dotplayer.exe` 测试桌面应用。安装程序在 `desktopApp/build/compose/binaries/main/exe/`，便携版可将完整的 `app/dotplayer/` 目录压缩成 ZIP。
+
+## 第三方组件与资料来源
+
+- Android 使用 VideoLAN libVLC 3.7.8（LGPL 2.1），Windows 使用 VideoLAN libVLC 3.0.24 及其插件。 [Android libVLC 源码](https://code.videolan.org/videolan/libvlcjni) · [Windows VLC 3.0.24 对应源码](https://download.videolan.org/pub/videolan/vlc/3.0.24/vlc-3.0.24.tar.xz)
+- 字体和组件的许可文本随应用打包。 [Android 许可文本](dotplayer/app/src/main/assets/licenses/) · [共享资源许可文本](dotplayer-kmp/shared/src/commonMain/composeResources/files/licenses/)
+- 应用及预览图中的影片资料和图片来自 TMDB，图片归各自权利人所有。This product uses the TMDB API but is not endorsed or certified by TMDB. [TMDB](https://www.themoviedb.org/)

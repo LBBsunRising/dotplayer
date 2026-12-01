@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">dotplayer</string>
+    <color name="launcher_background">#101C3F</color>
+    <style name="Theme.Dotplayer" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0B0B0B</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:colorAccent">#F2F2F2</item>
+    </style>
+</resources>

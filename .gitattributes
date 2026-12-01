@@ -1,0 +1,3 @@
+* text=auto
+/dotplayer-kmp/gradlew text eol=lf
+*.bat text eol=crlf
