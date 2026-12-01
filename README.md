@@ -2,7 +2,7 @@
 
 dotplayer 是面向 Windows 和 Android 的本地影音播放器。选定影音库后，应用扫描文件夹里的电影和剧集，可以从 TMDB 获取海报、简介、评分、导演和演员信息。两端使用 Kotlin Multiplatform、Compose Multiplatform 和 libVLC。
 
-![dotplayer Windows 影音墙主界面](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-windows-home.png)
+![dotplayer Windows 影音墙主界面](docs/images/windows-home.png)
 
 [下载 v1.3.0](https://github.com/LBBsunRising/dotplayer/releases/tag/v1.3.0) · [Windows 首页预览](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-windows-home.png) · [Android 首页预览](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-android-home.png)
 
