@@ -47,8 +47,6 @@ data class Playback(
     val seekable: Boolean = false,
 )
 
-data class TrackChoice(val id: Int, val name: String)
-
 data class PlaybackOptions(
     val audio: List<TrackChoice> = emptyList(),
     val subtitles: List<TrackChoice> = emptyList(),

@@ -24,7 +24,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Exe)
             packageName = "dotplayer"
-            packageVersion = "1.3.0"
+            packageVersion = "1.4.0"
             modules("java.desktop", "java.logging", "jdk.unsupported", "jdk.crypto.ec")
             appResourcesRootDir.set(project.layout.projectDirectory.dir("app-resources"))
             windows {

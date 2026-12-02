@@ -5,21 +5,29 @@ import com.dotplayer.catalog.readTmdbConfig
 import com.dotplayer.catalog.tmdbReadToken
 import com.dotplayer.demo.Clip
 import com.dotplayer.demo.DemoState
+import com.dotplayer.demo.FilmTrackSettings
 import com.dotplayer.demo.Playlist
+import com.dotplayer.demo.TrackMemory
 import com.dotplayer.demo.WatchProgress
 import com.dotplayer.demo.isStream
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+
+private val trackWrites = Any()
 
 internal class DesktopStore {
     val directory = System.getenv("DOTPLAYER_HOME_DIR")?.let(::File)
         ?: File(System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"), "dotplayer")
     private val file = File(directory, "settings.json")
+    private val trackFile = File(directory, "tracks.json")
+    private val trackLock = File(directory, "tracks.lock")
     private val saved = readJson(file, 4 * 1024 * 1024) ?: JSONObject()
     var root: File? = saved.optString("library").takeIf { it.isNotBlank() }?.let(::File)
     private var defaultToken = tmdbReadToken(saved.optString("tmdbDefault")).orEmpty().ifBlank {
@@ -37,6 +45,21 @@ internal class DesktopStore {
     val matches = linkedMapOf<String, String>()
     private val positions = linkedMapOf<String, Long>()
     private val durations = mutableMapOf<String, Long>()
+    val trackMemory: TrackMemory get() = TrackMemory.decode(readJson(trackFile)?.toString())
+
+    fun rememberTracks(id: String, change: (FilmTrackSettings) -> FilmTrackSettings): Boolean = synchronized(trackWrites) {
+        try {
+            Files.createDirectories(directory.toPath())
+            FileChannel.open(trackLock.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel ->
+                channel.lock().use {
+                    val updated = trackMemory.remember(id, change)
+                    writeBytes(trackFile, updated.encode().toByteArray())
+                }
+            }
+        } catch (_: IOException) {
+            false
+        }
+    }
 
     init {
         saved.optJSONObject("matches")?.let { json ->

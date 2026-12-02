@@ -496,7 +496,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }.getOrNull()
             }
-            if (playback.media?.id == current) controller?.addSubtitle(uri, fileFormat(name ?: uri.lastPathSegment.orEmpty()))
+            if (playback.media?.id == current) {
+                controller?.addSubtitle(uri, name ?: uri.lastPathSegment?.substringAfterLast('/') ?: "外挂字幕")
+            }
         }
     }
 

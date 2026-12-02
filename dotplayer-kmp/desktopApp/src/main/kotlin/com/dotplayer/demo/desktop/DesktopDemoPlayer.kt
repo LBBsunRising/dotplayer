@@ -10,10 +10,14 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import com.dotplayer.demo.Clip
 import com.dotplayer.demo.DemoPlayer
+import com.dotplayer.demo.FilmTrackSettings
 import com.dotplayer.demo.Playback
 import com.dotplayer.demo.PlaybackOptions
+import com.dotplayer.demo.SubtitleFiles
 import com.dotplayer.demo.TrackChoice
+import com.dotplayer.demo.TrackRestore
 import com.dotplayer.demo.isStream
+import com.dotplayer.demo.trackLanguage
 import com.sun.jna.Callback
 import com.sun.jna.Library
 import com.sun.jna.Memory
@@ -21,7 +25,9 @@ import com.sun.jna.Native
 import com.sun.jna.NativeLibrary
 import com.sun.jna.Pointer
 import com.sun.jna.StringArray
+import com.sun.jna.Structure
 import com.sun.jna.WString
+import com.sun.jna.ptr.PointerByReference
 import com.sun.jna.win32.StdCallLibrary
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.jetbrains.skia.ColorAlphaType
@@ -58,9 +64,12 @@ interface NativeVlc : Library {
     fun libvlc_media_new_location(instance: Pointer, url: String): Pointer?
     fun libvlc_media_add_option(media: Pointer, option: String)
     fun libvlc_media_release(media: Pointer)
+    fun libvlc_media_tracks_get(media: Pointer, tracks: PointerByReference): Int
+    fun libvlc_media_tracks_release(tracks: Pointer, count: Int)
     fun libvlc_media_player_new(instance: Pointer): Pointer?
     fun libvlc_media_player_release(player: Pointer)
     fun libvlc_media_player_set_media(player: Pointer, media: Pointer?)
+    fun libvlc_media_player_get_media(player: Pointer): Pointer?
     fun libvlc_media_player_play(player: Pointer): Int
     fun libvlc_media_player_set_pause(player: Pointer, pause: Int)
     fun libvlc_media_player_stop(player: Pointer)
@@ -92,6 +101,22 @@ interface NativeVlc : Library {
     fun libvlc_video_set_format_callbacks(player: Pointer, setup: VideoFormat, cleanup: VideoCleanup)
 }
 
+@Structure.FieldOrder("codec", "originalCodec", "id", "type", "profile", "level", "details", "bitrate", "language", "description")
+internal class NativeMediaTrack(address: Pointer) : Structure(address) {
+    @JvmField var codec = 0
+    @JvmField var originalCodec = 0
+    @JvmField var id = 0
+    @JvmField var type = 0
+    @JvmField var profile = 0
+    @JvmField var level = 0
+    @JvmField var details: Pointer? = null
+    @JvmField var bitrate = 0
+    @JvmField var language: Pointer? = null
+    @JvmField var description: Pointer? = null
+
+    init { read() }
+}
+
 private class Frame(val width: Int, val height: Int) {
     val pitch = ((width * 4 + 31) / 32) * 32
     val lines = ((height + 31) / 32) * 32
@@ -107,6 +132,12 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
     private var issue: String? = null
     private var isDisc = false
     private var startup = false
+    private var trackKey: String? = null
+    private var trackRestore: TrackRestore? = null
+    private var nextTrackRestoreAt = 0L
+    private var trackRestoreDeadline = 0L
+    private var triedSavedSubtitle = false
+    private var subtitleFiles = SubtitleFiles()
     private var lastFrameAt = 0L
     private val bitmap = MutableStateFlow<ImageBitmap?>(null)
     @Volatile private var frame: Frame? = null
@@ -180,6 +211,8 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
         stop()
         issue = null
         isDisc = clip.address?.endsWith(".iso", ignoreCase = true) == true && !isStream(clip.address)
+        trackKey = clip.address?.takeUnless(::isStream)?.let { File(it).absoluteFile.normalize().path.lowercase() }
+        trackRestore = trackKey?.let { store.trackMemory.restore(it) }?.takeIf { it.pending }
         try {
             val library = connect()
             val player = requireNotNull(handle)
@@ -232,7 +265,11 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
             startup = false
             library.libvlc_audio_set_volume(player, store.volume)
             library.libvlc_media_player_set_rate(player, store.rate)
+            val now = System.nanoTime()
+            nextTrackRestoreAt = now + 350_000_000L
+            trackRestoreDeadline = now + 4_000_000_000L
         }
+        if ((state == 3 || state == 4) && !startup) restoreTracks(library, player)
         return Playback(
             state == 3,
             library.libvlc_media_player_get_time(player).coerceAtLeast(0),
@@ -249,10 +286,14 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
     override fun options(): PlaybackOptions {
         val library = vlc ?: return PlaybackOptions()
         val player = handle ?: return PlaybackOptions()
+        val languages = library.trackLanguages(player)
+        val selectedSubtitle = library.libvlc_video_get_spu(player)
         return PlaybackOptions(
-            library.tracks(library.libvlc_audio_get_track_description(player)),
-            library.tracks(library.libvlc_video_get_spu_description(player)),
-            library.libvlc_audio_get_track(player), library.libvlc_video_get_spu(player),
+            library.tracks(library.libvlc_audio_get_track_description(player), languages, 0),
+            subtitleFiles.attach(
+                library.tracks(library.libvlc_video_get_spu_description(player), languages, 2), selectedSubtitle,
+            ),
+            library.libvlc_audio_get_track(player), selectedSubtitle,
             library.libvlc_media_player_get_rate(player).takeIf { it > 0 } ?: 1f,
             library.libvlc_audio_get_volume(player).takeIf { it >= 0 }?.coerceAtMost(100) ?: store.volume,
             library.libvlc_media_player_get_chapter(player), library.libvlc_media_player_get_chapter_count(player),
@@ -261,11 +302,23 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
     }
 
     override fun audio(track: Int) {
-        handle?.let { vlc?.libvlc_audio_set_track(it, track) }
+        val library = vlc ?: return
+        val player = handle ?: return
+        val choice = options().audio.firstOrNull { it.id == track }
+        if (library.libvlc_audio_set_track(player, track) == 0) {
+            trackRestore?.audioPending = false
+            if (choice != null) rememberTracks { it.copy(audio = choice) }
+        }
     }
 
     override fun subtitles(track: Int) {
-        handle?.let { vlc?.libvlc_video_set_spu(it, track) }
+        val library = vlc ?: return
+        val player = handle ?: return
+        val choice = if (track == -1) TrackChoice(-1, "关闭") else options().subtitles.firstOrNull { it.id == track }
+        if (library.libvlc_video_set_spu(player, track) == 0) {
+            trackRestore?.subtitlesPending = false
+            if (choice != null) rememberTracks { it.copy(subtitles = choice) }
+        }
     }
 
     override fun speed(rate: Float) {
@@ -282,17 +335,71 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
     }
 
     override fun subtitleDelay(ms: Int) {
-        handle?.let { vlc?.libvlc_video_set_spu_delay(it, ms.coerceIn(-120_000, 120_000) * 1000L) }
+        val player = handle ?: return
+        val delay = ms.coerceIn(-120_000, 120_000)
+        if (vlc?.libvlc_video_set_spu_delay(player, delay * 1000L) == 0) {
+            trackRestore?.subtitleDelayMs = null
+            rememberTracks { it.copy(subtitleDelayMs = delay) }
+        }
     }
 
     fun addSubtitle(file: File): Boolean {
+        val choice = TrackChoice.external(file.name, file.absolutePath)
+        if (!loadSubtitle(file, choice)) return false
+        trackRestore?.subtitlesPending = false
+        rememberTracks { it.copy(subtitles = choice) }
+        return true
+    }
+
+    private fun loadSubtitle(file: File, choice: TrackChoice): Boolean {
         val library = vlc ?: return false
         val player = handle ?: return false
-        return file.isFile && library.libvlc_media_player_add_slave(player, 0, file.toPath().toUri().toASCIIString(), 1) == 0
+        if (!file.isFile) return false
+        val before = library.tracks(library.libvlc_video_get_spu_description(player))
+        if (library.libvlc_media_player_add_slave(player, 0, file.toPath().toUri().toASCIIString(), 1) != 0) return false
+        subtitleFiles.added(choice, before)
+        return true
+    }
+
+    private fun rememberTracks(change: (FilmTrackSettings) -> FilmTrackSettings) {
+        val key = trackKey ?: return
+        if (!store.rememberTracks(key, change)) issue = "无法保存此影片的音轨和字幕设置。"
+    }
+
+    private fun restoreTracks(library: NativeVlc, player: Pointer) {
+        val restore = trackRestore?.takeIf { it.pending } ?: return
+        val now = System.nanoTime()
+        if (now < nextTrackRestoreAt) return
+        if (now > trackRestoreDeadline) {
+            trackRestore = null
+            return
+        }
+        nextTrackRestoreAt = now + 300_000_000L
+        if (restore.subtitlesPending && !triedSavedSubtitle) {
+            triedSavedSubtitle = true
+            val saved = restore.remembered.subtitles
+            if (saved?.externalFile?.let { loadSubtitle(File(it), saved) } == true) restore.subtitlesPending = false
+        }
+        val current = options()
+        if (restore.audioPending) restore.audio(current.audio, current.selectedAudio)?.let { id ->
+            if (id == current.selectedAudio || library.libvlc_audio_set_track(player, id) == 0) restore.audioPending = false
+        }
+        if (restore.subtitlesPending) restore.subtitles(current.subtitles, current.selectedSubtitle)?.let { id ->
+            if (id == current.selectedSubtitle || library.libvlc_video_set_spu(player, id) == 0) restore.subtitlesPending = false
+        }
+        restore.subtitleDelayMs?.let { delay ->
+            if (library.libvlc_video_set_spu_delay(player, delay.coerceIn(-120_000, 120_000) * 1000L) == 0) {
+                restore.subtitleDelayMs = null
+            }
+        }
     }
 
     override fun stop() {
         startup = false
+        trackKey = null
+        trackRestore = null
+        triedSavedSubtitle = false
+        subtitleFiles = SubtitleFiles()
         handle?.let { player ->
             vlc?.libvlc_media_player_stop(player)
             vlc?.libvlc_media_player_set_media(player, null)
@@ -317,7 +424,31 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
     }
 }
 
-private fun NativeVlc.tracks(head: Pointer?): List<TrackChoice> {
+private fun NativeVlc.trackLanguages(player: Pointer): Map<Pair<Int, Int>, String> {
+    val media = libvlc_media_player_get_media(player) ?: return emptyMap()
+    try {
+        val reference = PointerByReference()
+        val count = libvlc_media_tracks_get(media, reference)
+        val tracks = reference.value ?: return emptyMap()
+        try {
+            return buildMap {
+                for (index in 0 until count.coerceAtMost(256)) {
+                    val address = tracks.getPointer(index * Native.POINTER_SIZE.toLong()) ?: continue
+                    val track = NativeMediaTrack(address)
+                    track.language?.getString(0, "UTF-8")?.let { put(track.type to track.id, it) }
+                }
+            }
+        } finally {
+            libvlc_media_tracks_release(tracks, count)
+        }
+    } finally {
+        libvlc_media_release(media)
+    }
+}
+
+private fun NativeVlc.tracks(
+    head: Pointer?, languages: Map<Pair<Int, Int>, String> = emptyMap(), type: Int = -1,
+): List<TrackChoice> {
     if (head == null) return emptyList()
     val offset = Native.POINTER_SIZE.toLong()
     try {
@@ -326,7 +457,8 @@ private fun NativeVlc.tracks(head: Pointer?): List<TrackChoice> {
         while (node != null && tracks.size < 256) {
             val id = node.getInt(0)
             val label = node.getPointer(offset)?.getString(0, "UTF-8").orEmpty()
-            tracks.add(TrackChoice(id, if (id == -1) "关闭" else label.ifBlank { "轨道 ${tracks.size + 1}" }))
+            val name = if (id == -1) "关闭" else label.ifBlank { "轨道 ${tracks.size + 1}" }
+            tracks.add(TrackChoice(id, name, trackLanguage(languages[type to id], name)))
             node = node.getPointer(offset * 2)
         }
         return tracks

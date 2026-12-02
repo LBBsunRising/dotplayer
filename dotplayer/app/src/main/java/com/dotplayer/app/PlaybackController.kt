@@ -4,6 +4,11 @@ import android.content.res.AssetFileDescriptor
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
+import com.dotplayer.demo.FilmTrackSettings
+import com.dotplayer.demo.SubtitleFiles
+import com.dotplayer.demo.TrackChoice
+import com.dotplayer.demo.TrackRestore
+import com.dotplayer.demo.trackLanguage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,8 +38,8 @@ data class PlaybackState(
     val rate: Float = 1f,
     val aspect: AspectMode = AspectMode.Fit,
     val repeat: RepeatMode = RepeatMode.Off,
-    val audioTracks: List<Track> = emptyList(),
-    val subtitleTracks: List<Track> = emptyList(),
+    val audioTracks: List<TrackChoice> = emptyList(),
+    val subtitleTracks: List<TrackChoice> = emptyList(),
     val audioId: Int = -1,
     val subtitleId: Int = -1,
     val subtitleDelayMs: Long = 0L,
@@ -58,10 +63,15 @@ class PlaybackController(
         val descriptor: AssetFileDescriptor?,
         val softRetry: Boolean,
         var pendingPosition: Long,
+        val trackRestore: TrackRestore?,
     ) {
         var started = false
         var lastProgressAt = 0L
         val subtitles = mutableListOf<File>()
+        val subtitleFiles = SubtitleFiles()
+        var subtitleLoad: Job? = null
+        var restoreReady = false
+        var restoringExternal = false
     }
 
     private val mutableState = MutableStateFlow(PlaybackState())
@@ -70,6 +80,7 @@ class PlaybackController(
     val position = progress.asStateFlow()
     private var session: Session? = null
     private var opening: Job? = null
+    private var savingTracks: Job? = null
     private var surface: VLCVideoLayout? = null
     private var videoEnabled = true
     private var expectsPlay = false
@@ -111,6 +122,10 @@ class PlaybackController(
             var unownedPlayer: MediaPlayer? = null
             try {
                 val resumePosition = resumeAt ?: if (settings.resume) app.store.position(item.id) else 0L
+                val restore = item.trackMemoryKey()?.let { id ->
+                    savingTracks?.join()
+                    app.store.trackMemory().restore(id).takeIf { it.pending }
+                }
                 if (!item.isNetwork) withContext(Dispatchers.IO) {
                     descriptor = if (item.isSample) {
                         app.resources.openRawResourceFd(R.raw.mountain_preview)
@@ -137,7 +152,7 @@ class PlaybackController(
                 } finally {
                     source.release()
                 }
-                val active = Session(item, player, descriptor, softRetry, resumePosition)
+                val active = Session(item, player, descriptor, softRetry, resumePosition, restore)
                 session = active
                 unownedPlayer = null
                 descriptor = null
@@ -169,6 +184,7 @@ class PlaybackController(
         when (event.type) {
             MediaPlayer.Event.Buffering -> mutableState.value = current.copy(buffered = event.buffering.coerceIn(0f, 100f))
             MediaPlayer.Event.Playing -> {
+                val firstPlay = !active.started
                 active.started = true
                 if (!expectsPlay) {
                     active.player.pause()
@@ -182,6 +198,7 @@ class PlaybackController(
                 )
                 updateTracks(active)
                 takeResumePosition(active)
+                if (firstPlay) scheduleTrackRestore(active)
                 savePosition()
             }
             MediaPlayer.Event.Paused -> {
@@ -260,32 +277,75 @@ class PlaybackController(
         val player = active.player
         var width = state.value.width
         var height = state.value.height
+        val languages = mutableMapOf<Pair<Int, Int>, String>()
+        var foundVideo = false
         val source = player.media
         if (source != null) {
             try {
                 for (i in 0 until source.trackCount) {
-                    val track = source.getTrack(i) as? IMedia.VideoTrack ?: continue
-                    if (track.width > 0 && track.height > 0) {
+                    val track = source.getTrack(i) ?: continue
+                    track.language?.let { languages[track.type to track.id] = it }
+                    if (!foundVideo && track is IMedia.VideoTrack && track.width > 0 && track.height > 0) {
                         width = track.width
                         height = track.height
-                        break
+                        foundVideo = true
                     }
                 }
             } finally {
                 source.release()
             }
         }
+        val audio = player.audioTracks.orEmpty().map {
+            val name = if (it.id == -1) "关闭" else it.name ?: "音轨 ${it.id}"
+            TrackChoice(it.id, name, trackLanguage(languages[0 to it.id], name))
+        }
+        val subtitles = active.subtitleFiles.attach(player.spuTracks.orEmpty().filter { it.id >= 0 }.map {
+            val name = it.name ?: "字幕 ${it.id}"
+            TrackChoice(it.id, name, trackLanguage(languages[2 to it.id], name))
+        }, player.spuTrack)
+        if (active.restoreReady) restoreTracks(active, audio, subtitles)
         mutableState.value = state.value.copy(
-            audioTracks = player.audioTracks.orEmpty().map { Track(it.id, it.name ?: "音轨 ${it.id}") },
-            subtitleTracks = player.spuTracks.orEmpty().filter { it.id >= 0 }.map { Track(it.id, it.name ?: "字幕 ${it.id}") },
+            audioTracks = audio,
+            subtitleTracks = subtitles,
             audioId = player.audioTrack,
             subtitleId = player.spuTrack,
+            subtitleDelayMs = player.spuDelay / 1_000L,
             chapters = player.getChapters(-1).orEmpty().mapIndexed { index, chapter ->
                 Chapter(index, chapter.name?.takeIf(String::isNotBlank) ?: "章节 ${index + 1}", chapter.timeOffset)
             },
             chapterIndex = player.chapter,
             width = width, height = height,
         )
+    }
+
+    private fun scheduleTrackRestore(active: Session) {
+        val restore = active.trackRestore ?: return
+        scope.launch {
+            delay(350)
+            if (session !== active) return@launch
+            active.restoreReady = true
+            val external = restore.remembered.subtitles?.takeIf { it.externalFile != null }
+            if (restore.subtitlesPending && external != null && active.subtitleLoad?.isActive != true) {
+                loadSubtitle(active, external, restoring = true)
+            }
+            updateTracks(active)
+        }
+    }
+
+    private fun restoreTracks(active: Session, audio: List<TrackChoice>, subtitles: List<TrackChoice>) {
+        val restore = active.trackRestore ?: return
+        val player = active.player
+        if (restore.audioPending) restore.audio(audio, player.audioTrack)?.let { id ->
+            if (id == player.audioTrack || player.setAudioTrack(id)) restore.audioPending = false
+        }
+        if (restore.subtitlesPending && !active.restoringExternal) {
+            restore.subtitles(subtitles, player.spuTrack)?.let { id ->
+                if (id == player.spuTrack || player.setSpuTrack(id)) restore.subtitlesPending = false
+            }
+        }
+        restore.subtitleDelayMs?.let { ms ->
+            if (player.setSpuDelay(ms.coerceIn(-5_000, 5_000) * 1_000L)) restore.subtitleDelayMs = null
+        }
     }
 
     fun play() {
@@ -386,18 +446,34 @@ class PlaybackController(
 
     fun setAudio(id: Int) {
         val active = session ?: return
-        if (active.player.setAudioTrack(id)) updateTracks(active)
+        val choice = state.value.audioTracks.firstOrNull { it.id == id } ?: return
+        if (active.player.audioTrack == id || active.player.setAudioTrack(id)) {
+            active.trackRestore?.audioPending = false
+            rememberTracks(active) { it.copy(audio = choice) }
+            updateTracks(active)
+        }
     }
 
     fun setSubtitles(id: Int) {
         val active = session ?: return
-        if (active.player.setSpuTrack(id)) updateTracks(active)
+        val choice = if (id == -1) TrackChoice(-1, "关闭") else state.value.subtitleTracks.firstOrNull { it.id == id } ?: return
+        if (active.player.spuTrack == id || active.player.setSpuTrack(id)) {
+            active.trackRestore?.subtitlesPending = false
+            active.subtitleLoad?.cancel()
+            active.restoringExternal = false
+            rememberTracks(active) { it.copy(subtitles = choice) }
+            updateTracks(active)
+        }
     }
 
     fun changeSubtitleDelay(stepMs: Long) {
         val active = session ?: return
         val delay = (state.value.subtitleDelayMs + stepMs).coerceIn(-5_000, 5_000)
-        if (active.player.setSpuDelay(delay * 1_000)) mutableState.value = state.value.copy(subtitleDelayMs = delay)
+        if (active.player.setSpuDelay(delay * 1_000)) {
+            active.trackRestore?.subtitleDelayMs = null
+            rememberTracks(active) { it.copy(subtitleDelayMs = delay.toInt()) }
+            mutableState.value = state.value.copy(subtitleDelayMs = delay)
+        }
     }
 
     fun chapter(index: Int) {
@@ -417,12 +493,22 @@ class PlaybackController(
         session?.player?.setVideoScale(mode.toVlcScale())
     }
 
-    fun addSubtitle(uri: Uri, format: String) {
+    fun addSubtitle(uri: Uri, name: String) {
         val active = session ?: return
-        scope.launch {
+        active.trackRestore?.subtitlesPending = false
+        loadSubtitle(active, TrackChoice.external(name, uri.toString()), restoring = false)
+    }
+
+    private fun loadSubtitle(active: Session, choice: TrackChoice, restoring: Boolean) {
+        val uri = choice.externalFile?.let(Uri::parse) ?: return
+        if (uri.scheme !in setOf("content", "file")) return
+        active.subtitleLoad?.cancel()
+        active.restoringExternal = restoring
+        active.subtitleLoad = scope.launch {
             var copied: File? = null
             try {
                 withContext(Dispatchers.IO) {
+                    val format = fileFormat(choice.name)
                     val suffix = format.lowercase().takeIf { it in setOf("srt", "ass", "ssa", "vtt", "sub", "ttml") } ?: "srt"
                     val file = File.createTempFile("dotplayer-subtitle-", ".$suffix", app.cacheDir)
                     copied = file
@@ -443,19 +529,43 @@ class PlaybackController(
                 }
                 val file = copied ?: return@launch
                 if (session === active) {
+                    val before = state.value.subtitleTracks
                     if (active.player.addSlave(IMedia.Slave.Type.Subtitle, file.absolutePath, true)) {
                         active.subtitles.add(file)
+                        active.subtitleFiles.added(choice, before)
+                        active.trackRestore?.subtitlesPending = false
                         copied = null
-                        notice("已导入外挂字幕")
+                        if (!restoring) {
+                            if (active.item.trackMemoryKey() != null) app.library.retain(uri)
+                            rememberTracks(active) { it.copy(subtitles = choice) }
+                            notice("已导入外挂字幕")
+                        }
                         updateTracks(active)
-                    } else notice("无法加载此字幕文件")
+                    } else if (!restoring) notice("无法加载此字幕文件")
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                notice("无法读取此字幕文件")
+                if (!restoring) notice("无法读取此字幕文件")
             } finally {
                 copied?.delete()
+                if (restoring && session === active) {
+                    active.restoringExternal = false
+                    if (active.trackRestore?.subtitlesPending == true) updateTracks(active)
+                }
+            }
+        }
+    }
+
+    private fun rememberTracks(active: Session, change: (FilmTrackSettings) -> FilmTrackSettings) {
+        val id = active.item.trackMemoryKey() ?: return
+        val previous = savingTracks
+        savingTracks = scope.launch {
+            previous?.join()
+            try {
+                app.store.rememberTracks(id, change)
+            } catch (_: IOException) {
+                notice("无法保存此影片的音轨和字幕设置。")
             }
         }
     }
@@ -512,6 +622,7 @@ class PlaybackController(
     private fun releaseSession() {
         val active = session ?: return
         session = null
+        active.subtitleLoad?.cancel()
         active.player.setEventListener(null)
         active.player.detachViews()
         active.player.stop()
@@ -520,6 +631,8 @@ class PlaybackController(
         active.subtitles.forEach(File::delete)
     }
 }
+
+private fun MediaItem.trackMemoryKey(): String? = id.takeUnless { isNetwork || isSample }
 
 private fun AspectMode.toVlcScale() = when (this) {
     AspectMode.Fit -> MediaPlayer.ScaleType.SURFACE_BEST_FIT

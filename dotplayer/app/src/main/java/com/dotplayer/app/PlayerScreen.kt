@@ -541,13 +541,13 @@ private fun PlayerOptions(panel: PlayerPanel, model: PlayerViewModel, onSubtitle
             PlayerPanel.Audio -> {
                 if (state.audioTracks.isEmpty()) Text("此媒体没有可切换的音轨。", color = cinema.muted, modifier = Modifier.padding(12.dp))
                 state.audioTracks.forEach { track ->
-                    SheetOption(track.title, state.audioId == track.id) { controller?.setAudio(track.id); dismiss() }
+                    SheetOption(track.name, state.audioId == track.id) { controller?.setAudio(track.id); dismiss() }
                 }
             }
             PlayerPanel.Subtitles -> {
                 SheetOption("关闭", state.subtitleId < 0) { controller?.setSubtitles(-1); dismiss() }
                 state.subtitleTracks.forEach { track ->
-                    SheetOption(track.title, state.subtitleId == track.id) { controller?.setSubtitles(track.id); dismiss() }
+                    SheetOption(track.name, state.subtitleId == track.id) { controller?.setSubtitles(track.id); dismiss() }
                 }
                 SheetOption("导入外挂字幕", false, onSubtitle)
                 Row(Modifier.fillMaxWidth().padding(6.dp), verticalAlignment = Alignment.CenterVertically) {

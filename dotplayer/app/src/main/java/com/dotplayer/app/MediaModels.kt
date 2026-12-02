@@ -52,7 +52,6 @@ data class MediaItem(
 data class MediaFolder(val id: String, val title: String, val treeId: String = id)
 data class LibrarySnapshot(val videos: List<MediaItem> = emptyList(), val audio: List<MediaItem> = emptyList())
 data class FolderSnapshot(val children: List<MediaFolder> = emptyList(), val media: List<MediaItem> = emptyList(), val error: String? = null)
-data class Track(val id: Int, val title: String)
 data class Chapter(val index: Int, val title: String, val timeMs: Long)
 
 val streamSchemes = setOf("http", "https", "rtsp", "rtsps", "rtmp", "rtmps")

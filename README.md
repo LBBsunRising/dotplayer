@@ -6,26 +6,26 @@ dotplayer 是面向 Windows 和 Android 的本地影音播放器。选定影音�
 | --- | --- |
 | <img src="docs/images/windows-home.png" alt="dotplayer Windows 影音墙首页" width="550"> | <img src="docs/images/android-home.png" alt="dotplayer Android 影音墙首页" width="215"> |
 
-[下载 v1.3.0](https://github.com/LBBsunRising/dotplayer/releases/tag/v1.3.0) · [Windows 首页预览](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-windows-home.png) · [Android 首页预览](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-android-home.png)
+[下载 v1.4.0](https://github.com/LBBsunRising/dotplayer/releases/tag/v1.4.0) · [Windows 首页预览](docs/images/windows-home.png) · [Android 首页预览](docs/images/android-home.png)
 
 ## 下载与安装
 
 | 平台 | 选择 | 下载 |
 | --- | --- | --- |
-| Windows x64 | 安装版 | [EXE](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-windows-x64.exe) |
-| Windows x64 | 便携版 | [ZIP](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-windows-x64.zip) |
-| Android | ARM64 手机和平板 | [ARM64 APK](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-android-arm64.apk) |
-| Android | x86_64 模拟器 | [x86_64 APK](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-android-x86_64.apk) |
-| Android | 发行方签名和上架 | [未签名 AAB](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/dotplayer-1.3.0-android-unsigned.aab) |
+| Windows x64 | 安装版 | [EXE](https://github.com/LBBsunRising/dotplayer/releases/download/v1.4.0/dotplayer-1.4.0-windows-x64.exe) |
+| Windows x64 | 便携版 | [ZIP](https://github.com/LBBsunRising/dotplayer/releases/download/v1.4.0/dotplayer-1.4.0-windows-x64.zip) |
+| Android | ARM64 手机和平板 | [ARM64 APK](https://github.com/LBBsunRising/dotplayer/releases/download/v1.4.0/dotplayer-1.4.0-android-arm64.apk) |
+| Android | x86_64 模拟器 | [x86_64 APK](https://github.com/LBBsunRising/dotplayer/releases/download/v1.4.0/dotplayer-1.4.0-android-x86_64.apk) |
+| Android | 发行方签名和上架 | [未签名 AAB](https://github.com/LBBsunRising/dotplayer/releases/download/v1.4.0/dotplayer-1.4.0-android-unsigned.aab) |
 
 **Windows** 运行 EXE 安装，或完整解压 ZIP 后运行其中的 `dotplayer.exe`。便携包包含 Java 运行时和 libVLC。EXE 安装程序未做 Authenticode 签名，可先通过发布页的校验文件核对下载内容。
 
 **Android** 需要 Android 7.0（API 24）或更新版本。vivo X100 Ultra 等 ARM64 设备选择 ARM64 APK，打开 APK 并按系统提示授予安装权限。发布页的 APK 使用测试签名。覆盖安装要求与已装应用的签名相同，卸载旧版会清除该应用的数据。
 
-可用 PowerShell 计算下载文件的 SHA-256，与发布页记录比对。 [SHA256SUMS.txt](https://github.com/LBBsunRising/dotplayer/releases/download/v1.3.0/SHA256SUMS.txt)
+可用 PowerShell 计算下载文件的 SHA-256，与发布页记录比对。 [SHA256SUMS.txt](https://github.com/LBBsunRising/dotplayer/releases/download/v1.4.0/SHA256SUMS.txt)
 
 ~~~powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath '.\dotplayer-1.3.0-windows-x64.zip'
+Get-FileHash -Algorithm SHA256 -LiteralPath '.\dotplayer-1.4.0-windows-x64.zip'
 ~~~
 
 ## 建立影音库
@@ -72,6 +72,12 @@ Windows 还可在启动前通过环境变量 `DOTPLAYER_TMDB_CONFIG` 指定 JSON
 | 播放 ISO | 用「打开文件」选择未加密的 DVD-Video 或蓝光 ISO，直接播放视频标题 |
 
 播放键在播放中切换为暂停图标。Windows 可按 `Space` 播放／暂停、`F11` 切换全屏、`Esc` 退出全屏，也可把媒体文件路径作为启动参数。Windows 当前的视频输出最高为 1920 × 1080。
+
+### 音轨与字幕记忆
+
+在播放选项中手动选择音轨或字幕。重开同一部本地影片时，dotplayer 会恢复已选轨道、字幕开关和字幕延迟，仍可访问的外挂字幕也会重新载入。
+
+新影片首次播放时，dotplayer 分别根据本机已有的音轨和字幕选择匹配语言。同一部片每类只保留最后一次手动选择。完整语言名和标准代码会合并统计，例如 English、eng、en 和 en-US 都归为英语。用匹配的轨道播放，全部偏好都匹配不上时沿用播放器默认。
 
 ### 常见问题
 

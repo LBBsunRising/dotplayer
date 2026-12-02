@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.*
+import com.dotplayer.demo.FilmTrackSettings
+import com.dotplayer.demo.TrackMemory
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -142,6 +144,7 @@ class PlayerStore(private val context: Context, private val database: PlayerData
     private val filmRootTitleKey = stringPreferencesKey("film-library-title")
     private val tmdbDefaultKey = stringPreferencesKey("tmdb-default-token")
     private val tmdbOverrideKey = stringPreferencesKey("tmdb-token-override")
+    private val trackMemoryKey = stringPreferencesKey("playback-track-memory")
 
     private val preferences = settingsFile.data.catch { error ->
         if (error is IOException) emit(emptyPreferences()) else throw error
@@ -215,6 +218,15 @@ class PlayerStore(private val context: Context, private val database: PlayerData
     }
 
     private fun matchKey(id: String) = stringPreferencesKey("film-match-" + filmStorageKey(id))
+
+    suspend fun trackMemory(): TrackMemory = TrackMemory.decode(preferences.first()[trackMemoryKey])
+
+    suspend fun rememberTracks(id: String, change: (FilmTrackSettings) -> FilmTrackSettings) {
+        settingsFile.edit { settings ->
+            val memory = TrackMemory.decode(settings[trackMemoryKey])
+            settings[trackMemoryKey] = memory.remember(id, change).encode()
+        }
+    }
 
     suspend fun position(id: String) = dao.position(id) ?: 0L
 
