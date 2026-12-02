@@ -13,7 +13,7 @@ android-media = "1.7.1"
 android-vlc = "3.7.8"
 windows-vlc = "3.0.24"
 windows-vlc-sha256 = "fcf30850371ad10c9373cc4f0f4501e7dee49e3e9ae9f20c72fb2661a1ca6323"
-jna = "5.18.1"
+jna = "5.19.1"
 json = "20250517"
 junit = "4.13.2"
 
