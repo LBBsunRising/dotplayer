@@ -10,6 +10,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.dotplayer.demo.SmbLocation
+import com.dotplayer.demo.SmbLogin
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +20,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONException
 import java.io.IOException
@@ -90,6 +94,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var playbackObserver: Job? = null
     private var positionObserver: Job? = null
     private var scanJob: Job? = null
+    private val mediaScan = Mutex()
+    private var loadedMediaAccess: Pair<LibraryAccess, LibraryAccess>? = null
     private var folderJob: Job? = null
     private var filmJob: Job? = null
     private var filmSettings = FilmLibrarySettings()
@@ -103,7 +109,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     @OptIn(FlowPreview::class)
     private fun loadData() {
-        viewModelScope.launch { store.settings.collect { settings = it } }
+        viewModelScope.launch {
+            store.settings.collect {
+                settings = it
+                app.diagnostics.enabled = it.diagnostics
+            }
+        }
         viewModelScope.launch { store.recent.collect { history = it } }
         viewModelScope.launch { store.favorites.collect { favorites = it } }
         viewModelScope.launch { store.folders.collect { folders = it } }
@@ -117,7 +128,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 refreshFilmWall()
             }
         }
-        viewModelScope.launch { library.changes.debounce(450).collect { refresh() } }
+        viewModelScope.launch { library.changes.debounce(450).collect { refresh(force = true) } }
     }
 
     fun bind(owner: PlaybackService) {
@@ -148,19 +159,32 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         playback = PlaybackState()
     }
 
-    fun refresh() {
+    fun refresh(force: Boolean = false) {
         val videos = library.access(MediaKind.Video)
         val audio = library.access(MediaKind.Audio)
-        if (videoAccess != videos || audioAccess != audio) library.clearThumbnails()
+        val access = videos to audio
+        val changed = access != (videoAccess to audioAccess)
+        if (!force && !changed && videos != LibraryAccess.Partial &&
+            (scanJob?.isActive == true || loadedMediaAccess == access)) return
+        if (changed) {
+            library.clearThumbnails()
+            shelf = shelf.copy(
+                videos = shelf.videos.takeIf { videoAccess == videos }.orEmpty(),
+                audio = shelf.audio.takeIf { audioAccess == audio }.orEmpty(),
+            )
+        }
         videoAccess = videos
         audioAccess = audio
         scanJob?.cancel()
         scanJob = viewModelScope.launch {
-            scanning = true
-            try {
-                shelf = library.scan()
-            } finally {
-                scanning = false
+            mediaScan.withLock {
+                scanning = true
+                try {
+                    shelf = library.scan()
+                    loadedMediaAccess = access
+                } finally {
+                    scanning = false
+                }
             }
         }
     }
@@ -244,9 +268,34 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun chooseFilmLibrary(uri: Uri) {
         viewModelScope.launch {
             val folder = saveAuthorizedFolder(uri) ?: return@launch
-            store.setFilmRoot(folder)
-            navigate(Page.Home)
+            try {
+                store.addFilmRoot(folder)
+                navigate(Page.Home)
+            } catch (_: IOException) {
+                notice("无法保存影音库目录。")
+            }
         }
+    }
+
+    suspend fun addSmbLibrary(location: SmbLocation, login: SmbLogin?): String? {
+        val folder = MediaFolder(location.mediaUri().toString(), location.title)
+        return try {
+            val result = app.smb.browse(location, login ?: store.smbLogin(location))
+            if (result.error != null) return result.error
+            val wasAdded = filmSettings.roots.any { it.id == folder.id }
+            store.addFilmRoot(folder, login)
+            if (wasAdded) refreshFilmWall()
+            null
+        } catch (_: IOException) {
+            "无法读取或保存 SMB 源，请检查共享账号并重试。"
+        }
+    }
+
+    suspend fun removeFilmLibrary(id: String): String? = try {
+        store.clearFilmRoot(id)
+        null
+    } catch (_: IOException) {
+        "无法保存影音库设置。"
     }
 
     fun importTmdbDefault(uri: Uri) {
@@ -266,8 +315,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 notice("无法导入。请选择带有 TMDB 读取令牌的配置文件。")
                 return@launch
             }
-            store.setDefaultTmdbToken(token)
-            notice("已导入 TMDB 默认配置。")
+            if (saveTmdb { store.setDefaultTmdbToken(token) }) notice("已导入 TMDB 默认配置。")
         }
     }
 
@@ -277,16 +325,46 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             notice("请填写 TMDB API Read Access Token。")
             return false
         }
-        viewModelScope.launch { store.setTmdbToken(token) }
+        viewModelScope.launch { saveTmdb { store.setTmdbToken(token) } }
         return true
     }
 
     fun disableTmdb() {
-        viewModelScope.launch { store.setTmdbToken("") }
+        viewModelScope.launch { saveTmdb { store.setTmdbToken("") } }
     }
 
     fun restoreTmdbDefault() {
-        viewModelScope.launch { store.useDefaultTmdbToken() }
+        viewModelScope.launch { saveTmdb { store.useDefaultTmdbToken() } }
+    }
+
+    fun exportDiagnostics(uri: Uri) {
+        viewModelScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                try {
+                    val bytes = app.diagnostics.read()
+                    app.contentResolver.openOutputStream(uri, "wt")?.use { it.write(bytes) } != null
+                } catch (_: IOException) {
+                    false
+                } catch (_: SecurityException) {
+                    false
+                }
+            }
+            notice(if (saved) "诊断日志已导出。" else "无法导出诊断日志。")
+        }
+    }
+
+    private suspend fun saveTmdb(action: suspend () -> Unit): Boolean {
+        try {
+            action()
+            return true
+        } catch (_: IOException) {
+            notice("无法保存 TMDB 设置。")
+        } catch (_: java.security.GeneralSecurityException) {
+            notice("系统无法加密 TMDB 凭据。")
+        } catch (_: java.security.ProviderException) {
+            notice("系统无法加密 TMDB 凭据。")
+        }
+        return false
     }
 
     suspend fun filmSeason(id: Int, season: Int) = tmdb.season(id, season, filmSettings.tmdbToken)
@@ -299,21 +377,32 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun refreshFilmWallIfIdle() {
-        if (filmSettings.root != null && filmJob?.isActive != true) refreshFilmWall()
+        if (filmSettings.roots.isNotEmpty() && filmJob?.isActive != true) refreshFilmWall()
     }
 
     fun refreshFilmWall(force: Boolean = false) {
         filmJob?.cancel()
         val config = filmSettings
-        val root = config.root
-        if (root == null) {
+        val roots = config.roots
+        if (roots.isEmpty()) {
             filmWall = FilmWallState()
             return
         }
         filmJob = viewModelScope.launch {
-            val previousItems = filmWall.items.takeIf { filmWall.root?.id == root.id }.orEmpty()
-            filmWall = FilmWallState(root = root, items = previousItems, scanning = true)
-            val index = library.indexFilmFolder(root)
+            val previousItems = filmWall.items.takeIf { filmWall.roots == roots }.orEmpty()
+            filmWall = FilmWallState(roots = roots, items = previousItems, scanning = true)
+            val accounts = mutableMapOf<String, SmbLogin?>()
+            val index = library.indexFilmFolders(roots) { folder ->
+                val location = Uri.parse(folder.id).smbLocation()
+                    ?: return@indexFilmFolders FolderSnapshot(error = "SMB 路径无效。")
+                try {
+                    val key = location.shareKey
+                    if (key !in accounts) accounts[key] = store.smbLogin(location)
+                    app.smb.browse(location, accounts[key])
+                } catch (_: IOException) {
+                    FolderSnapshot(error = "无法访问 SMB 目录。")
+                }
+            }
             val overrides = withContext(Dispatchers.IO) { store.filmMatches(index.groups) }
             val lookups = index.groups.map { group ->
                 group.lookup.copy(imdbId = overrides[group.id] ?: group.lookup.imdbId)
@@ -330,14 +419,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 lookups.indices.filter { force || cache[lookups[it].cacheKey]?.fresh != true }
                     .groupBy { lookups[it].cacheKey }
             }
-            filmWall = FilmWallState(root, resolved.toList(), pending = needed.size, error = index.error)
+            filmWall = FilmWallState(roots, resolved.toList(), pending = needed.size, error = index.error)
             for (batch in needed.values.chunked(3)) {
                 val hits = try {
                     coroutineScope {
                         batch.map { indices -> async { indices to tmdb.find(lookups[indices.first()], config.tmdbToken) } }.awaitAll()
                     }
                 } catch (error: TmdbProblem) {
-                    filmWall = filmWall.copy(pending = 0, error = error.message)
+                    filmWall = filmWall.copy(pending = 0, error = listOfNotNull(index.error, error.message).joinToString("\n"))
                     break
                 }
                 for ((indices, hit) in hits) {

@@ -116,7 +116,13 @@ internal fun DemoPlaybackScreen(
                 Column(Modifier.weight(1f)) {
                     Text(clip.title, color = Color.White, fontWeight = FontWeight.SemiBold,
                         fontSize = if (compact) 17.sp else 23.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(if (clip.address == null) "内置样片" else if (isStream(clip.address)) "网络流" else "本地文件",
+                    val source = when {
+                        clip.address == null -> "内置样片"
+                        clip.address.startsWith("\\\\") -> "SMB 共享"
+                        isStream(clip.address) -> "网络流"
+                        else -> "本地文件"
+                    }
+                    Text(source,
                         color = Color.White.copy(alpha = .7f), fontSize = 12.sp)
                 }
                 IconAction("settings", "播放设置", Color.White) { showOptions = true; interaction++ }

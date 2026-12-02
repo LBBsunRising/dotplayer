@@ -6,7 +6,10 @@ import android.graphics.BitmapFactory
 import android.util.AtomicFile
 import android.util.LruCache
 import com.dotplayer.catalog.filmConnection
+import com.dotplayer.catalog.readCachedPoster
 import com.dotplayer.catalog.readFilmBytes
+import com.dotplayer.catalog.safePosterSize
+import com.dotplayer.catalog.trimPosterCache
 import com.dotplayer.catalog.trustedPoster
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -22,7 +25,7 @@ internal fun filmStorageKey(value: String): String = com.dotplayer.catalog.filmS
 
 internal class FilmArtwork(context: Context) {
     // Reuse the poster directory from the previous version.
-    private val artwork = File(context.cacheDir, "omdb-posters")
+    private val artwork by lazy { File(context.cacheDir, "omdb-posters").also { trimPosterCache(it) } }
     private val downloads = Semaphore(3)
     private val bitmaps = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
@@ -35,7 +38,7 @@ internal class FilmArtwork(context: Context) {
             withContext(Dispatchers.IO) {
                 bitmaps.get(address)?.let { return@withContext it }
                 val file = File(artwork, filmStorageKey(address))
-                val stored = if (file.isFile) runCatching { file.readBytes() }.getOrNull() else null
+                val stored = readCachedPoster(file, 6 * 1024 * 1024)
                 val cached = stored?.let(::decodePoster)
                 if (cached != null) {
                     bitmaps.put(address, cached)
@@ -56,6 +59,7 @@ internal class FilmArtwork(context: Context) {
                 val bitmap = decodePoster(bytes) ?: return@withContext null
                 bitmaps.put(address, bitmap)
                 writeFilmCache(file, bytes)
+                trimPosterCache(artwork)
                 bitmap
             }
         }
@@ -65,7 +69,7 @@ internal class FilmArtwork(context: Context) {
 private fun decodePoster(bytes: ByteArray): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    if (!safePosterSize(bounds.outWidth, bounds.outHeight)) return null
     var sample = 1
     while (bounds.outWidth / sample > 800 || bounds.outHeight / sample > 1_200) sample *= 2
     return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })

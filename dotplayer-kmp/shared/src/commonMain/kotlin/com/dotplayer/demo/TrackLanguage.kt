@@ -1,5 +1,11 @@
 package com.dotplayer.demo
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+internal expect fun loadLanguageRows(): String
+
+// Canonical codes and names from ISO 639-2 and the IANA registry (2026-11-30).
 private val chineseVariants = setOf("zh-hans", "zh-hant", "yue", "gan", "hak", "hsn", "nan", "wuu")
 private val simplifiedRegions = setOf("cn", "sg")
 private val traditionalRegions = setOf("tw", "hk", "mo")
@@ -51,7 +57,7 @@ private class LanguageIndex {
     val names = mutableMapOf<String, String>()
 
     init {
-        for (chunk in standardLanguageRows) for (line in chunk.lineSequence()) {
+        for (line in loadLanguageRows().lineSequence()) {
             if (line.isBlank()) continue
             val (language, aliases, labels) = line.split('|', limit = 3)
             codes[language] = language
@@ -63,6 +69,10 @@ private class LanguageIndex {
 }
 
 private val languages by lazy { LanguageIndex() }
+suspend fun prepareTrackLanguages() = withContext(Dispatchers.Default) {
+    languages
+    Unit
+}
 private val space = Regex("""[\s\p{Zs}]+""")
 private val tagSyntax = Regex("""[a-z]{2,3}(?:-[a-z0-9]{1,8})*""")
 private val brackets = Regex("""[\[(（【{]([^\[\]()（）【】{}]+)[\])）】}]""")

@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "dotplayer-kmp"
-include(":shared", ":androidApp", ":desktopApp")
+include(":shared", ":catalog", ":androidApp", ":desktopApp")

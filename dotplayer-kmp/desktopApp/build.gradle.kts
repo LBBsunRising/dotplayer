@@ -8,15 +8,19 @@ plugins {
 
 dependencies {
     implementation(project(":shared"))
+    implementation(project(":catalog"))
     implementation(compose.desktop.currentOs)
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.10.2")
-    implementation("net.java.dev.jna:jna:5.18.1")
-    implementation("org.json:json:20250517")
+    implementation(libs.coroutines.swing)
+    implementation(libs.jna)
+    implementation(libs.json)
+    testImplementation(libs.junit)
 }
 
-kotlin.sourceSets.main {
-    kotlin.srcDir(rootProject.file("../dotplayer/app/src/main/java/com/dotplayer/catalog"))
+tasks.jar {
+    manifest.attributes("Implementation-Version" to project.version.toString())
 }
+
+val bundleVlc = providers.gradleProperty("dotplayer.bundleVlc").map(String::toBooleanStrict).orElse(true)
 
 compose.desktop {
     application {
@@ -24,9 +28,9 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Exe)
             packageName = "dotplayer"
-            packageVersion = "1.4.0"
+            packageVersion = project.version.toString()
             modules("java.desktop", "java.logging", "jdk.unsupported", "jdk.crypto.ec")
-            appResourcesRootDir.set(project.layout.projectDirectory.dir("app-resources"))
+            if (bundleVlc.get()) appResourcesRootDir.set(project.layout.projectDirectory.dir("app-resources"))
             windows {
                 iconFile.set(project.file("dotplayer.ico"))
                 menu = true

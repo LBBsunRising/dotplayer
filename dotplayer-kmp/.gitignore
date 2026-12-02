@@ -1,0 +1,6 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+*.local.json
+desktopApp/app-resources/windows-x64/libvlc/

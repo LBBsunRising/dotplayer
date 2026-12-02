@@ -10,7 +10,10 @@ import com.dotplayer.catalog.filmConnection
 import com.dotplayer.catalog.filmStorageKey
 import com.dotplayer.catalog.imdbIdFrom
 import com.dotplayer.catalog.locateMedia
+import com.dotplayer.catalog.readCachedPoster
 import com.dotplayer.catalog.readFilmBytes
+import com.dotplayer.catalog.safePosterSize
+import com.dotplayer.catalog.trimPosterCache
 import com.dotplayer.catalog.trustedPoster
 import com.dotplayer.demo.Clip
 import com.dotplayer.demo.DemoState
@@ -18,6 +21,8 @@ import com.dotplayer.demo.EpisodeInfo
 import com.dotplayer.demo.Film
 import com.dotplayer.demo.FilmFile
 import com.dotplayer.demo.LibraryFolder
+import com.dotplayer.demo.SmbLocation
+import com.dotplayer.demo.SmbLogin
 import com.dotplayer.demo.isAudioFile
 import com.dotplayer.demo.isSupportedMedia
 import kotlinx.coroutines.CoroutineScope
@@ -32,6 +37,8 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Image
+import org.jetbrains.skia.Codec
+import org.jetbrains.skia.Data
 import java.io.File
 import java.io.IOException
 import java.nio.file.FileVisitResult
@@ -55,11 +62,55 @@ internal class DesktopCatalog(
     private var entries = emptyList<CatalogEntry>()
     private var scan: Job? = null
 
-    fun select(folder: File) {
-        store.root = folder
-        state.setFolder(LibraryFolder(folder.displayName(), emptyList()))
-        persist()
+    fun addFolders(folders: List<File>) {
+        val error = updateSources(store.roots + folders.map { it.absoluteFile.normalize() }, store.smbAccounts)
+        if (error != null) state.message = error
+    }
+
+    suspend fun addSmb(location: SmbLocation, login: SmbLogin?): String? {
+        if (location.port != 445) return "Windows 共享目录使用 SMB 默认端口 445。"
+        val folder = location.windowsFolder()
+        val share = folder.smbLocation() ?: return "SMB 共享路径无效。"
+        val encrypted = store.smbAccounts[share.shareKey]
+        val validated = withContext(Dispatchers.IO) {
+            try {
+                val account = login ?: encrypted?.let { WindowsSmb.decrypt(share.shareKey, it) }
+                val error = WindowsSmb.connect(location, account)
+                when {
+                    error != null -> error to null
+                    !WindowsSmb.canList(folder) -> "无法读取共享目录，请检查共享地址、网络和权限。" to null
+                    else -> null to login?.let { WindowsSmb.encrypt(share.shareKey, it) }
+                }
+            } catch (_: IOException) {
+                "无法读取或保存 Windows SMB 凭据。" to null
+            } catch (_: LinkageError) {
+                "当前系统无法加载 Windows SMB 服务。" to null
+            }
+        }
+        val (error, account) = validated
+        if (error != null) return error
+        val accounts = if (account == null) store.smbAccounts else store.smbAccounts + (share.shareKey to account)
+        return updateSources(store.roots + folder, accounts)
+    }
+
+    fun removeFolder(id: String): String? {
+        val remaining = store.roots.filterNot { it.sourceKey() == id }
+        val shares = remaining.mapNotNull { it.smbLocation()?.shareKey }.toSet()
+        return updateSources(remaining, store.smbAccounts.filterKeys { it in shares })
+    }
+
+    private fun updateSources(roots: List<File>, accounts: Map<String, String>): String? {
+        val priorRoots = store.roots
+        val priorAccounts = store.smbAccounts
+        store.roots = roots.distinctBy(File::sourceKey)
+        store.smbAccounts = accounts
+        if (!store.save(state)) {
+            store.roots = priorRoots
+            store.smbAccounts = priorAccounts
+            return "无法保存影音库设置。"
+        }
         refresh()
+        return null
     }
 
     fun persist() {
@@ -92,19 +143,20 @@ internal class DesktopCatalog(
     }
 
     fun refresh(force: Boolean = false, forceIds: Set<String> = emptySet()) {
-        val root = store.root ?: return
         scan?.cancel()
-        state.readingFolder = true
+        val roots = store.roots
+        val accounts = store.smbAccounts
+        state.readingFolder = roots.isNotEmpty()
         state.pendingMatches = 0
         state.wallIssue = null
+        if (roots.isEmpty()) {
+            entries = emptyList()
+            state.updateFolder(null)
+            return
+        }
+        if (entries.isEmpty()) state.updateFolder(LibraryFolder(roots.libraryTitle(), emptyList()))
         scan = scope.launch {
-            val index = try {
-                indexFolder(root)
-            } catch (_: IOException) {
-                FolderIndex(emptyList(), "影音库目录暂不可访问，请重新选择。")
-            } catch (_: SecurityException) {
-                FolderIndex(emptyList(), "没有读取影音库目录的权限。")
-            }
+            val index = indexFolders(roots, accounts)
             entries = index.entries
             details.clear()
             attempted.clear()
@@ -150,7 +202,7 @@ internal class DesktopCatalog(
                 state.pendingMatches = remaining
                 val problem = outcomes.firstNotNullOfOrNull(MatchResult::issue)
                 if (problem != null) {
-                    state.wallIssue = problem
+                    state.wallIssue = listOfNotNull(index.issue, problem).joinToString("\n")
                     state.pendingMatches = 0
                     break
                 }
@@ -174,9 +226,9 @@ internal class DesktopCatalog(
     }
 
     private fun publish() {
-        val root = store.root ?: return
+        val roots = store.roots.takeIf { it.isNotEmpty() } ?: return
         val favorite = state.favorites.toHashSet()
-        state.updateFolder(LibraryFolder(root.displayName(), entries.map { entry ->
+        state.updateFolder(LibraryFolder(roots.libraryTitle(), entries.map { entry ->
             val data = details[entry.id]
             Film(
                 id = entry.id,
@@ -204,17 +256,53 @@ internal class DesktopCatalog(
     }
 }
 
-private data class CatalogEntry(val id: String, val lookup: FilmLookup, val files: List<FilmFile>, val audio: Boolean)
+internal data class CatalogEntry(val id: String, val lookup: FilmLookup, val files: List<FilmFile>, val audio: Boolean)
 private data class MatchResult(val id: String, val details: FilmDetails? = null, val issue: String? = null)
-private data class FolderIndex(val entries: List<CatalogEntry>, val issue: String?)
+internal data class FolderIndex(val entries: List<CatalogEntry>, val issue: String?)
 private data class IndexedFile(val lookup: FilmLookup, val file: FilmFile, val audio: Boolean)
 
-private suspend fun indexFolder(root: File): FolderIndex = withContext(Dispatchers.IO) {
-    val context = coroutineContext
+internal suspend fun indexFolders(roots: List<File>, accounts: Map<String, String>): FolderIndex = withContext(Dispatchers.IO) {
+    val groups = linkedMapOf<String, MutableList<IndexedFile>>()
+    val seenMedia = hashSetOf<Path>()
+    val failed = linkedSetOf<String>()
+    val connected = hashSetOf<String>()
+    for (root in roots) {
+        ensureActive()
+        try {
+            val smb = root.smbLocation()
+            val account = smb?.let { accounts[it.shareKey] }
+            if (smb != null && account != null && smb.shareKey !in connected) {
+                val error = WindowsSmb.connect(smb, WindowsSmb.decrypt(smb.shareKey, account))
+                if (error != null) throw IOException(error)
+                connected.add(smb.shareKey)
+            }
+            if (scanFolder(root, groups, seenMedia)) failed.add(root.displayName())
+        } catch (_: IOException) {
+            failed.add(root.displayName())
+        } catch (_: SecurityException) {
+            failed.add(root.displayName())
+        } catch (_: LinkageError) {
+            failed.add(root.displayName())
+        }
+    }
+    val order = compareBy<FilmFile> { it.season ?: Int.MAX_VALUE }.thenBy { it.episode ?: Int.MAX_VALUE }
+        .thenBy { it.clip.title.lowercase(Locale.ROOT) }
+    val entries = groups.map { (group, files) ->
+        val lookup = files.first().lookup.copy(imdbId = files.mapNotNull { it.lookup.imdbId }.distinct().singleOrNull())
+        CatalogEntry(group, lookup, files.map(IndexedFile::file).sortedWith(order), files.first().audio)
+    }.sortedBy { it.lookup.title.lowercase(Locale.ROOT) }
+    FolderIndex(entries, failed.takeIf { it.isNotEmpty() }?.let { "部分目录暂不可读取 · ${it.joinToString("、")}" })
+}
+
+private suspend fun scanFolder(
+    root: File,
+    groups: MutableMap<String, MutableList<IndexedFile>>,
+    seenMedia: MutableSet<Path>,
+): Boolean {
+    val context = kotlin.coroutines.coroutineContext
     val base = root.toPath().toAbsolutePath().normalize()
     if (!Files.isDirectory(base)) throw IOException("Directory unavailable")
     val realBase = base.toRealPath()
-    val groups = linkedMapOf<String, MutableList<IndexedFile>>()
     val visited = hashSetOf<Path>()
     var skipped = false
     Files.walkFileTree(base, object : SimpleFileVisitor<Path>() {
@@ -233,6 +321,7 @@ private suspend fun indexFolder(root: File): FolderIndex = withContext(Dispatche
             context.ensureActive()
             val name = path.fileName.toString()
             if (!attrs.isRegularFile || !isSupportedMedia(name)) return FileVisitResult.CONTINUE
+            if (!seenMedia.add(realBase.resolve(base.relativize(path)))) return FileVisitResult.CONTINUE
             val audio = isAudioFile(name)
             val names = listOf(root.displayName()) + base.relativize(path.parent).map(Path::toString).filter(String::isNotBlank)
             val clip = Clip(name, path.toString())
@@ -258,38 +347,39 @@ private suspend fun indexFolder(root: File): FolderIndex = withContext(Dispatche
             return FileVisitResult.CONTINUE
         }
     })
-    val order = compareBy<FilmFile> { it.season ?: Int.MAX_VALUE }.thenBy { it.episode ?: Int.MAX_VALUE }
-        .thenBy { it.clip.title.lowercase(Locale.ROOT) }
-    val entries = groups.map { (group, files) ->
-        val lookup = files.first().lookup.copy(imdbId = files.mapNotNull { it.lookup.imdbId }.distinct().singleOrNull())
-        CatalogEntry(group, lookup, files.map(IndexedFile::file).sortedWith(order), files.first().audio)
-    }.sortedBy { it.lookup.title.lowercase(Locale.ROOT) }
-    FolderIndex(entries, if (skipped) "部分子目录暂不可访问。" else null)
+    return skipped
 }
 
 internal fun File.displayName(): String = name.ifBlank { absolutePath }
+internal fun File.sourceKey(): String = absoluteFile.normalize().path.lowercase(Locale.ROOT)
+private fun List<File>.libraryTitle(): String = singleOrNull()?.displayName() ?: "$size 个目录"
 
 private class DesktopPosters(private val directory: File) {
     private val permits = Semaphore(4)
     private val memory = LinkedHashMap<String, ImageBitmap>(32, .75f, true)
+    private val cache by lazy { directory.also { trimPosterCache(it) } }
 
     suspend fun load(url: String): ImageBitmap? = withContext(Dispatchers.IO) {
         val address = trustedPoster(url) ?: return@withContext null
         val key = filmStorageKey(address)
         permits.withPermit {
             synchronized(memory) { memory[key] }?.let { return@withPermit it }
-            val file = File(directory, "$key.img")
+            val file = File(cache, "$key.img")
             val image = try {
-                val cached = if (file.isFile) file.inputStream().use { it.readFilmBytes(8 * 1024 * 1024) } else null
+                val cached = readCachedPoster(file, 8 * 1024 * 1024)
                 cached?.let(::decode) ?: download(address)?.let { bytes ->
-                    decode(bytes)?.also { writeBytes(file, bytes) }
+                    decode(bytes)?.also { if (writeBytes(file, bytes)) trimPosterCache(cache) }
                 }
             } catch (_: IOException) {
                 null
             }
             if (image != null) synchronized(memory) {
                 memory[key] = image
-                if (memory.size > 36) memory.remove(memory.keys.first())
+                var bytes = memory.values.sumOf { it.width.toLong() * it.height * 4 }
+                while (bytes > 48L * 1024 * 1024) {
+                    val removed = memory.remove(memory.keys.first()) ?: break
+                    bytes -= removed.width.toLong() * removed.height * 4
+                }
             }
             image
         }
@@ -307,7 +397,10 @@ private class DesktopPosters(private val directory: File) {
     }
 
     private fun decode(bytes: ByteArray): ImageBitmap? = try {
-        Image.makeFromEncoded(bytes).toComposeImageBitmap()
+        val allowed = Data.makeFromBytes(bytes).use { data ->
+            Codec.makeFromData(data).use { codec -> safePosterSize(codec.width, codec.height) }
+        }
+        if (allowed) Image.makeFromEncoded(bytes).toComposeImageBitmap() else null
     } catch (_: RuntimeException) {
         null
     }

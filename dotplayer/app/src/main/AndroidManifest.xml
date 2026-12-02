@@ -18,7 +18,8 @@
         android:theme="@style/Theme.Dotplayer">
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenLayout|screenSize|smallestScreenSize"
+            android:configChanges="keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize"
+            android:resizeableActivity="true"
             android:exported="true"
             android:launchMode="singleTop"
             android:supportsPictureInPicture="true"

@@ -235,7 +235,7 @@ private fun LibraryToolbar(state: DemoState, actions: WallActions, wide: Boolean
             if (folder != null) {
                 Row(
                     Modifier.clip(CircleShape).background(colors.surface).clickable(
-                        enabled = !state.readingFolder, onClickLabel = "选择影音库", role = Role.Button, onClick = actions.openFolder,
+                        onClickLabel = "管理影音库", role = Role.Button, onClick = actions.openFolder,
                     ).padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {

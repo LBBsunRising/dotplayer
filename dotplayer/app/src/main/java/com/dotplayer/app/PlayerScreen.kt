@@ -109,7 +109,12 @@ private fun PlayerHeader(media: MediaItem, onBack: () -> Unit, onLock: () -> Uni
         GlyphButton("arrow_back", "返回", onBack, tint = OnArtwork, background = ControlBackground, border = ControlBorder)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(media.title, color = OnArtwork, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            val type = when { media.isSample -> "内置样片"; media.isNetwork -> "网络流"; else -> "本地文件" }
+            val type = when {
+                media.isSample -> "内置样片"
+                media.isSmb -> "SMB 共享"
+                media.isNetwork -> "网络流"
+                else -> "本地文件"
+            }
             Text(
                 listOf(media.format, media.quality, type).filter(String::isNotBlank).joinToString(" · "),
                 color = ArtworkMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -167,7 +172,7 @@ private fun PlayerTimeline(key: String, model: PlayerViewModel, onDragging: (Boo
     val shownTime = (fraction * duration).toLong()
     val showHours = duration >= 3_600_000
     val sliderState = remember(key) { SliderState() }
-    sliderState.value = fraction.coerceIn(0f, 1f)
+    SideEffect { sliderState.value = fraction.coerceIn(0f, 1f) }
     Slider(
         state = sliderState,
         onValueChange = {

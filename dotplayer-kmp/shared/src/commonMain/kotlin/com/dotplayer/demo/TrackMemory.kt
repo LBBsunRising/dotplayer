@@ -23,14 +23,43 @@ data class FilmTrackSettings(
     val audio: TrackChoice? = null,
     val subtitles: TrackChoice? = null,
     val subtitleDelayMs: Int? = null,
+) {
+    fun preferredLanguage(subtitles: Boolean): String? {
+        val track = if (subtitles) this.subtitles else audio
+        return if (subtitles && track?.id == -1) Disabled else track?.language
+    }
+
+    fun encode(): String = toJson().toString()
+
+    internal fun toJson(): JsonObject = buildJsonObject {
+        audio?.let { put("audio", it.encode()) }
+        subtitles?.let { put("subtitles", it.encode()) }
+        subtitleDelayMs?.let { put("subtitleDelayMs", it) }
+    }
+
+    companion object {
+        fun decode(text: String?): FilmTrackSettings =
+            text?.let { runCatching { Json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+                ?.trackSettings() ?: FilmTrackSettings()
+    }
+}
+
+const val trackMemoryLimit = 2_000
+
+private fun JsonObject.trackSettings() = FilmTrackSettings(
+    (this["audio"] as? JsonObject)?.decodeTrack(),
+    (this["subtitles"] as? JsonObject)?.decodeTrack(),
+    (this["subtitleDelayMs"] as? JsonPrimitive)?.intOrNull,
 )
 
 class TrackMemory(private val films: Map<String, FilmTrackSettings> = emptyMap()) {
     fun forFilm(id: String): FilmTrackSettings = films[id] ?: FilmTrackSettings()
+    fun entries(): List<Pair<String, FilmTrackSettings>> = films.toList()
 
     fun remember(id: String, change: (FilmTrackSettings) -> FilmTrackSettings): TrackMemory {
         val updated = LinkedHashMap(films)
         updated[id] = change(updated.remove(id) ?: FilmTrackSettings())
+        if (updated.size > trackMemoryLimit) updated.remove(updated.keys.first())
         return TrackMemory(updated)
     }
 
@@ -41,19 +70,14 @@ class TrackMemory(private val films: Map<String, FilmTrackSettings> = emptyMap()
     private fun learnedLanguages(subtitles: Boolean): List<String> {
         val frequency = linkedMapOf<String, Int>()
         for (film in films.values.toList().asReversed()) {
-            val track = if (subtitles) film.subtitles else film.audio
-            val language = if (subtitles && track?.id == -1) Disabled else track?.language
+            val language = film.preferredLanguage(subtitles)
             if (language != null) frequency[language] = (frequency[language] ?: 0) + 1
         }
         return frequency.keys.sortedByDescending { frequency.getValue(it) }
     }
 
     fun encode(): String = buildJsonObject {
-        for ((id, settings) in films) put(id, buildJsonObject {
-            settings.audio?.let { put("audio", it.encode()) }
-            settings.subtitles?.let { put("subtitles", it.encode()) }
-            settings.subtitleDelayMs?.let { put("subtitleDelayMs", it) }
-        })
+        for ((id, settings) in films) put(id, settings.toJson())
     }.toString()
 
     companion object {
@@ -62,12 +86,8 @@ class TrackMemory(private val films: Map<String, FilmTrackSettings> = emptyMap()
                 ?: return TrackMemory()
             val films = root.mapNotNull { (id, value) ->
                 val settings = value as? JsonObject ?: return@mapNotNull null
-                id to FilmTrackSettings(
-                    (settings["audio"] as? JsonObject)?.decodeTrack(),
-                    (settings["subtitles"] as? JsonObject)?.decodeTrack(),
-                    (settings["subtitleDelayMs"] as? JsonPrimitive)?.intOrNull,
-                )
-            }.toMap()
+                id to settings.trackSettings()
+            }.takeLast(trackMemoryLimit).toMap()
             return TrackMemory(films)
         }
     }

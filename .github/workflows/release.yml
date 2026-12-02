@@ -1,0 +1,73 @@
+name: Prepare signed release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2025
+    environment: release
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install Android SDK packages
+        shell: pwsh
+        run: |
+          & (Join-Path $env:ANDROID_HOME 'cmdline-tools/latest/bin/sdkmanager.bat') --install 'platforms;android-37.1' 'build-tools;36.1.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and sign distribution packages
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          DOTPLAYER_ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          DOTPLAYER_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          DOTPLAYER_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+          DOTPLAYER_WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $properties = Get-Content -LiteralPath dotplayer-kmp/gradle.properties -Raw
+          $version = [regex]::Match($properties, '(?m)^dotplayer.version=([0-9]+\.[0-9]+\.[0-9]+)\s*$').Groups[1].Value
+          if (!$version -or $env:RELEASE_TAG -cne "v$version") { throw 'Tag and dotplayer.version differ.' }
+          $env:DOTPLAYER_ANDROID_KEYSTORE = Join-Path $env:RUNNER_TEMP 'dotplayer-release.jks'
+          $pfx = Join-Path $env:RUNNER_TEMP 'dotplayer-windows-signing.pfx'
+          try {
+            [IO.File]::WriteAllBytes($env:DOTPLAYER_ANDROID_KEYSTORE, [Convert]::FromBase64String($env:ANDROID_KEYSTORE_BASE64))
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_PFX_BASE64))
+            $password = ConvertTo-SecureString $env:WINDOWS_PFX_PASSWORD -AsPlainText -Force
+            $certificate = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+            $env:DOTPLAYER_WINDOWS_CERT_THUMBPRINT = $certificate.Thumbprint
+            ./scripts/package-release.ps1 -Mode Distribution -OutputDirectory dist/release
+          } finally {
+            Remove-Item -LiteralPath $env:DOTPLAYER_ANDROID_KEYSTORE,$pfx -ErrorAction SilentlyContinue
+          }
+      - name: Create draft release with verified assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $assets = Get-ChildItem -LiteralPath dist/release -File | Select-Object -ExpandProperty FullName
+          gh release create $env:RELEASE_TAG @assets --verify-tag --draft --title "dotplayer $env:RELEASE_TAG" --notes-file CHANGELOG.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

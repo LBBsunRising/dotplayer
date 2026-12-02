@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="about_dotplayer">关于 dotplayer</string>
+    <string name="open_source_notices">版本与开源许可证</string>
+    <string name="diagnostics">诊断日志</string>
+</resources>

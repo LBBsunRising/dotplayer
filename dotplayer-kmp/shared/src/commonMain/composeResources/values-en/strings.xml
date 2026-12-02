@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="about_dotplayer">About dotplayer</string>
+    <string name="open_source_notices">Version and open-source licenses</string>
+    <string name="diagnostics">Diagnostic log</string>
+</resources>

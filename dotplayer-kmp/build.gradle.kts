@@ -1,9 +1,14 @@
 plugins {
-    id("com.android.application") version "9.4.1" apply false
-    id("com.android.kotlin.multiplatform.library") version "9.4.1" apply false
-    id("org.jetbrains.kotlin.multiplatform") version "2.2.10" apply false
-    id("org.jetbrains.kotlin.jvm") version "2.2.10" apply false
-    id("org.jetbrains.kotlin.plugin.compose") version "2.2.10" apply false
-    id("org.jetbrains.compose") version "1.12.2" apply false
-    id("com.google.devtools.ksp") version "2.3.7" apply false
+    alias(libs.plugins.android.application) apply false
+    alias(libs.plugins.android.kmp) apply false
+    alias(libs.plugins.kotlin.multiplatform) apply false
+    alias(libs.plugins.kotlin.jvm) apply false
+    alias(libs.plugins.kotlin.compose) apply false
+    alias(libs.plugins.jetbrains.compose) apply false
+    alias(libs.plugins.ksp) apply false
+}
+
+subprojects {
+    version = providers.gradleProperty("dotplayer.version").get()
+    dependencyLocking { lockAllConfigurations() }
 }

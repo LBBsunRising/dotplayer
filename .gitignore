@@ -21,6 +21,8 @@ keystore.properties
 *.pem
 
 # Release outputs and separately downloaded dependencies
+/dist/
+/diagnostics/
 /dotplayer-kmp/artifacts/
 /dotplayer-kmp/desktopApp/app-resources/windows-x64/libvlc/
 /vlc/

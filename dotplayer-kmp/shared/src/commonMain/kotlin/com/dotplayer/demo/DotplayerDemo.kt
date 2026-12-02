@@ -373,7 +373,7 @@ private fun ColumnScope.Settings(
             Text("影音库", color = colors.onSurface, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             Text(state.folder?.name ?: "请选择目录", color = colors.onSurfaceVariant, fontSize = 13.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                Action("folder_open", "选择目录", openFolder, !state.readingFolder)
+                Action("folder_open", "管理影音库", openFolder)
             }
         }
         settings()

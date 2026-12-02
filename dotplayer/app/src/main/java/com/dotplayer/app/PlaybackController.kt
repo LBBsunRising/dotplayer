@@ -3,11 +3,13 @@ package com.dotplayer.app
 import android.content.res.AssetFileDescriptor
 import android.net.Uri
 import android.os.SystemClock
-import android.util.Log
+import com.dotplayer.catalog.DiagnosticEvent
 import com.dotplayer.demo.FilmTrackSettings
+import com.dotplayer.demo.ResumeSeek
 import com.dotplayer.demo.SubtitleFiles
 import com.dotplayer.demo.TrackChoice
 import com.dotplayer.demo.TrackRestore
+import com.dotplayer.demo.prepareTrackLanguages
 import com.dotplayer.demo.trackLanguage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -62,7 +64,7 @@ class PlaybackController(
         val player: MediaPlayer,
         val descriptor: AssetFileDescriptor?,
         val softRetry: Boolean,
-        var pendingPosition: Long,
+        val resume: ResumeSeek,
         val trackRestore: TrackRestore?,
     ) {
         var started = false
@@ -121,12 +123,15 @@ class PlaybackController(
             var descriptor: AssetFileDescriptor? = null
             var unownedPlayer: MediaPlayer? = null
             try {
+                prepareTrackLanguages()
                 val resumePosition = resumeAt ?: if (settings.resume) app.store.position(item.id) else 0L
                 val restore = item.trackMemoryKey()?.let { id ->
                     savingTracks?.join()
-                    app.store.trackMemory().restore(id).takeIf { it.pending }
+                    app.store.tracks.restore(id).takeIf { it.pending }
                 }
-                if (!item.isNetwork) withContext(Dispatchers.IO) {
+                val smbLocation = if (item.isSmb) item.uri.smbLocation() ?: throw IOException("Invalid SMB location") else null
+                val smbLogin = smbLocation?.let { app.store.smbLogin(it) }
+                if (!item.isNetwork && smbLocation == null) withContext(Dispatchers.IO) {
                     descriptor = if (item.isSample) {
                         app.resources.openRawResourceFd(R.raw.mountain_preview)
                     } else {
@@ -138,10 +143,11 @@ class PlaybackController(
                 unownedPlayer = player
                 val source = descriptor?.let { Media(engine, it) } ?: Media(engine, item.uri)
                 try {
+                    source.applySmbLogin(smbLogin)
                     source.setHWDecoderEnabled(decode != DecodeMode.Software, decode == DecodeMode.Hardware)
                     source.addOption(":subsdec-encoding=${settings.encoding}")
                     source.addOption(":freetype-rel-fontsize=${settings.subtitleSize}")
-                    if (item.isNetwork) source.addOption(":network-caching=1000")
+                    if (item.isNetwork || item.isSmb) source.addOption(":network-caching=1000")
                     if (item.isDiscImage) {
                         // SAF streams carry no extension. libbluray is the Blu-ray stream demuxer name.
                         source.addOption(":demux=dvd,libbluray,none")
@@ -152,25 +158,29 @@ class PlaybackController(
                 } finally {
                     source.release()
                 }
-                val active = Session(item, player, descriptor, softRetry, resumePosition, restore)
+                val active = Session(item, player, descriptor, softRetry, ResumeSeek(resumePosition), restore)
                 session = active
                 unownedPlayer = null
                 descriptor = null
                 player.setEventListener { event -> if (session === active) onEvent(active, event) }
                 attachActiveSurface()
                 player.setVolume(volume)
+                app.diagnostics.record(DiagnosticEvent.MEDIA_OPEN, if (item.isSmb) 1 else 0)
                 if (expectsPlay) player.play()
                 else mutableState.value = state.value.copy(status = PlaybackStatus.Paused)
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: SecurityException) {
+            } catch (error: SecurityException) {
+                app.diagnostics.record(DiagnosticEvent.MEDIA_ERROR, error = error)
                 fail("无法读取文件。请通过系统文件选择器重新授权。")
-            } catch (_: IOException) {
-                fail("暂时打不开这个文件，请检查存储设备或重新选择。")
-            } catch (_: LinkageError) {
+            } catch (error: IOException) {
+                app.diagnostics.record(DiagnosticEvent.MEDIA_ERROR, error = error)
+                fail(if (item.isSmb) "无法读取 SMB 影片，请在影音库检查共享连接与账号。" else "暂时打不开这个文件，请检查存储设备或重新选择。")
+            } catch (error: LinkageError) {
+                app.diagnostics.record(DiagnosticEvent.NATIVE_LOAD, error = error)
                 fail("设备无法加载播放引擎。")
             } catch (error: RuntimeException) {
-                Log.w("DotplayerPlayback", "Media initialization: " + error.javaClass.simpleName + " at " + error.stackTrace.firstOrNull())
+                app.diagnostics.record(DiagnosticEvent.MEDIA_ERROR, error = error)
                 fail("播放初始化失败。")
             } finally {
                 unownedPlayer?.release()
@@ -197,7 +207,6 @@ class PlaybackController(
                     duration = active.player.length.coerceAtLeast(current.duration), seekable = active.player.isSeekable,
                 )
                 updateTracks(active)
-                takeResumePosition(active)
                 if (firstPlay) scheduleTrackRestore(active)
                 savePosition()
             }
@@ -207,17 +216,18 @@ class PlaybackController(
             }
             MediaPlayer.Event.SeekableChanged -> {
                 mutableState.value = current.copy(seekable = event.seekable)
-                takeResumePosition(active)
             }
             MediaPlayer.Event.LengthChanged -> {
                 mutableState.value = current.copy(duration = event.lengthChanged.coerceAtLeast(0))
-                takeResumePosition(active)
             }
             MediaPlayer.Event.TimeChanged -> {
                 val now = SystemClock.elapsedRealtime()
                 if (now - active.lastProgressAt >= 150) {
                     active.lastProgressAt = now
-                    progress.value = event.timeChanged.coerceAtLeast(0)
+                    val clock = event.timeChanged.coerceAtLeast(0)
+                    val resume = active.resume.target(clock, current.duration, current.seekable, current.playing, 1_500)
+                    if (resume != null) active.player.setTime(resume)
+                    progress.value = resume ?: clock
                 }
             }
             MediaPlayer.Event.ESAdded, MediaPlayer.Event.ESDeleted, MediaPlayer.Event.ESSelected, MediaPlayer.Event.Vout ->
@@ -241,34 +251,25 @@ class PlaybackController(
                 }
             }
             MediaPlayer.Event.EncounteredError -> {
-                val retry = !active.softRetry && settings.decode == DecodeMode.Auto && active.descriptor != null &&
+                app.diagnostics.record(DiagnosticEvent.MEDIA_ERROR, event.type)
+                val retry = !active.softRetry && settings.decode == DecodeMode.Auto && (active.descriptor != null || active.item.isSmb) &&
                     active.item.kind == MediaKind.Video && active.player.videoTracksCount > 0
                 scope.launch {
                     if (session === active) {
                         if (retry) {
+                            app.diagnostics.record(DiagnosticEvent.SOFTWARE_RETRY)
                             notice("正在尝试软件解码")
                             start(active.item, current.queue, progress.value, softRetry = true)
                         } else {
                             fail(when {
                                 active.item.isNetwork -> "无法连接或播放该网络流。"
+                                active.item.isSmb -> "无法播放 SMB 影片，请检查共享连接和文件读取权限。"
                                 active.item.isDiscImage -> "无法播放此 ISO。请确认镜像内含可播放的 DVD 或蓝光视频。"
                                 else -> "无法解码此媒体，可在设置中切换解码方式。"
                             })
                         }
                     }
                 }
-            }
-        }
-    }
-
-    private fun takeResumePosition(active: Session) {
-        val seek = active.pendingPosition
-        val length = state.value.duration
-        if (seek > 0 && active.started && active.player.isSeekable && length > 0) {
-            active.pendingPosition = 0
-            if (seek < length - 1_500) {
-                active.player.setTime(seek)
-                progress.value = seek
             }
         }
     }
@@ -428,6 +429,7 @@ class PlaybackController(
     }
 
     fun seek(time: Long) {
+        session?.resume?.cancel()
         val state = state.value
         if (state.seekable && state.duration > 0) {
             val target = time.coerceIn(0, state.duration)
@@ -563,7 +565,7 @@ class PlaybackController(
         savingTracks = scope.launch {
             previous?.join()
             try {
-                app.store.rememberTracks(id, change)
+            app.store.tracks.remember(id, change)
             } catch (_: IOException) {
                 notice("无法保存此影片的音轨和字幕设置。")
             }
@@ -613,7 +615,7 @@ class PlaybackController(
     private fun savePosition(completed: Boolean = false) {
         val active = session ?: return
         val current = state.value
-        if (!active.started) return
+        if (!active.started || (active.resume.pending && !completed)) return
         val finished = current.duration > 0 && progress.value >= current.duration - 1_500
         val time = if (completed || finished || !settings.resume) 0L else progress.value
         scope.launch { app.store.rememberPlayback(active.item, time, current.duration) }

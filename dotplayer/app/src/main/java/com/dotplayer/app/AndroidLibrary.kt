@@ -20,6 +20,8 @@ import android.util.LruCache
 import android.util.Size
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.sync.Semaphore
@@ -42,7 +44,6 @@ class AndroidLibrary(private val context: Context) {
         for (uri in listOf(videoCollection, audioCollection)) {
             runCatching { resolver.registerContentObserver(uri, true, observer) }
         }
-        trySend(Unit)
         awaitClose { resolver.unregisterContentObserver(observer) }
     }
 
@@ -71,8 +72,9 @@ class AndroidLibrary(private val context: Context) {
         LibrarySnapshot(readCollection(MediaKind.Video), readCollection(MediaKind.Audio))
     }
 
-    private fun readCollection(kind: MediaKind): List<MediaItem> {
+    private suspend fun readCollection(kind: MediaKind): List<MediaItem> {
         if (access(kind) == LibraryAccess.None) return emptyList()
+        val scan = currentCoroutineContext()
         val columns = arrayOf(
             MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE,
             MediaStore.MediaColumns.DURATION, MediaStore.MediaColumns.DATE_ADDED,
@@ -84,10 +86,12 @@ class AndroidLibrary(private val context: Context) {
         } else listOf(if (kind == MediaKind.Video) videoCollection else audioCollection)
 
         return collections.flatMap { uri ->
-            runCatching {
+            scan.ensureActive()
+            try {
                 resolver.query(uri, columns, null, null, null)?.use { cursor ->
                     buildList {
                         while (cursor.moveToNext()) {
+                            scan.ensureActive()
                             val title = cursor.text(MediaStore.MediaColumns.DISPLAY_NAME) ?: continue
                             if (title.isBlank()) continue
                             val id = ContentUris.withAppendedId(uri, cursor.number(MediaStore.MediaColumns._ID))
@@ -100,7 +104,13 @@ class AndroidLibrary(private val context: Context) {
                         }
                     }
                 }.orEmpty()
-            }.getOrDefault(emptyList())
+            } catch (_: SecurityException) {
+                emptyList()
+            } catch (_: android.database.sqlite.SQLiteException) {
+                emptyList()
+            } catch (_: IllegalArgumentException) {
+                emptyList()
+            }
         }.sortedByDescending { it.addedAt }
     }
 
@@ -170,7 +180,7 @@ class AndroidLibrary(private val context: Context) {
     }
 
     suspend fun thumbnail(item: MediaItem): Bitmap? {
-        if (item.isNetwork || item.isSample || item.isDiscImage) return null
+        if (item.isNetwork || item.isSmb || item.isSample || item.isDiscImage) return null
         thumbnails.get(item.id)?.let { return it }
         return thumbnailSlots.withPermit {
             withContext(Dispatchers.IO) {

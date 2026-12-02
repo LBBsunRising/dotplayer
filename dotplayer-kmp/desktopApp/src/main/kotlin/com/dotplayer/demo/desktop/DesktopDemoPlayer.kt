@@ -5,14 +5,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import com.dotplayer.catalog.DiagnosticEvent
 import com.dotplayer.demo.Clip
 import com.dotplayer.demo.DemoPlayer
 import com.dotplayer.demo.FilmTrackSettings
 import com.dotplayer.demo.Playback
 import com.dotplayer.demo.PlaybackOptions
+import com.dotplayer.demo.ResumeSeek
 import com.dotplayer.demo.SubtitleFiles
 import com.dotplayer.demo.TrackChoice
 import com.dotplayer.demo.TrackRestore
@@ -20,7 +20,6 @@ import com.dotplayer.demo.isStream
 import com.dotplayer.demo.trackLanguage
 import com.sun.jna.Callback
 import com.sun.jna.Library
-import com.sun.jna.Memory
 import com.sun.jna.Native
 import com.sun.jna.NativeLibrary
 import com.sun.jna.Pointer
@@ -29,13 +28,9 @@ import com.sun.jna.Structure
 import com.sun.jna.WString
 import com.sun.jna.ptr.PointerByReference
 import com.sun.jna.win32.StdCallLibrary
-import kotlinx.coroutines.flow.MutableStateFlow
-import org.jetbrains.skia.ColorAlphaType
-import org.jetbrains.skia.ColorType
-import org.jetbrains.skia.Image
-import org.jetbrains.skia.ImageInfo
 import java.io.File
-import kotlin.math.min
+
+private class MissingVlcRuntime : IllegalStateException("VLC x64 is unavailable")
 
 interface VideoFormat : Callback {
     fun invoke(data: Pointer, chroma: Pointer, width: Pointer, height: Pointer, pitch: Pointer, lines: Pointer): Int
@@ -58,6 +53,7 @@ interface WindowsEnvironment : StdCallLibrary {
 }
 
 interface NativeVlc : Library {
+    fun libvlc_get_version(): String
     fun libvlc_new(argc: Int, argv: StringArray): Pointer?
     fun libvlc_release(instance: Pointer)
     fun libvlc_media_new_path(instance: Pointer, path: String): Pointer?
@@ -117,15 +113,7 @@ internal class NativeMediaTrack(address: Pointer) : Structure(address) {
     init { read() }
 }
 
-private class Frame(val width: Int, val height: Int) {
-    val pitch = ((width * 4 + 31) / 32) * 32
-    val lines = ((height + 31) / 32) * 32
-    val bytes = ByteArray(pitch * lines)
-    val memory = Memory(bytes.size.toLong())
-    val format = ImageInfo(width, height, ColorType.BGRA_8888, ColorAlphaType.OPAQUE)
-}
-
-internal class DesktopDemoPlayer(private val sample: File, private val store: DesktopStore) : DemoPlayer, AutoCloseable {
+internal class DesktopDemoPlayer(private val sample: () -> File, private val store: DesktopStore) : DemoPlayer, AutoCloseable {
     private var vlc: NativeVlc? = null
     private var core: Pointer? = null
     private var handle: Pointer? = null
@@ -137,48 +125,10 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
     private var nextTrackRestoreAt = 0L
     private var trackRestoreDeadline = 0L
     private var triedSavedSubtitle = false
+    var resume = ResumeSeek()
     private var subtitleFiles = SubtitleFiles()
-    private var lastFrameAt = 0L
-    private val bitmap = MutableStateFlow<ImageBitmap?>(null)
-    @Volatile private var frame: Frame? = null
-
-    private val format = object : VideoFormat {
-        override fun invoke(data: Pointer, chroma: Pointer, width: Pointer, height: Pointer, pitch: Pointer, lines: Pointer): Int {
-            val sourceWidth = width.getInt(0).coerceAtLeast(2)
-            val sourceHeight = height.getInt(0).coerceAtLeast(2)
-            val scale = min(1f, min(1920f / sourceWidth, 1080f / sourceHeight))
-            val output = Frame((sourceWidth * scale).toInt().coerceAtLeast(2), (sourceHeight * scale).toInt().coerceAtLeast(2))
-            chroma.write(0, "RV32".toByteArray(), 0, 4)
-            width.setInt(0, output.width)
-            height.setInt(0, output.height)
-            pitch.setInt(0, output.pitch)
-            lines.setInt(0, output.lines)
-            frame = output
-            return 1
-        }
-    }
-    private val cleanup = object : VideoCleanup {
-        override fun invoke(data: Pointer?) {
-            frame?.memory?.close()
-            frame = null
-        }
-    }
-    private val lock = object : VideoLock {
-        override fun invoke(data: Pointer?, planes: Pointer): Pointer? {
-            planes.setPointer(0, frame?.memory)
-            return null
-        }
-    }
-    private val display = object : VideoDisplay {
-        override fun invoke(data: Pointer?, picture: Pointer?) {
-            val current = frame ?: return
-            val now = System.nanoTime()
-            if (now - lastFrameAt < 29_000_000L) return
-            lastFrameAt = now
-            current.memory.read(0, current.bytes, 0, current.bytes.size)
-            bitmap.value = Image.makeRaster(current.format, current.bytes, current.pitch).toComposeImageBitmap()
-        }
-    }
+    private val video = DesktopVideoOutput(store.diagnostics)
+    private val bitmap = video.bitmap
 
     private fun connect(): NativeVlc {
         vlc?.let { return it }
@@ -186,7 +136,7 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
         val override = System.getenv("DOTPLAYER_VLC_DIR")?.let(::File)
         val installed = System.getenv("ProgramFiles")?.let { File(it, "VideoLAN/VLC") }
         val directory = listOfNotNull(override, staged, installed).firstOrNull { File(it, "libvlc.dll").isFile }
-            ?: error("找不到 libVLC 运行库。")
+            ?: throw MissingVlcRuntime()
         val env = Native.load("kernel32", WindowsEnvironment::class.java)
         env.SetEnvironmentVariableW(WString("VLC_PLUGIN_PATH"), WString(File(directory, "plugins").absolutePath))
         NativeLibrary.getInstance(File(directory, "libvlccore.dll").absolutePath)
@@ -199,8 +149,8 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
             library.libvlc_release(instance)
             error("无法创建播放器。")
         }
-        library.libvlc_video_set_callbacks(player, lock, null, display, null)
-        library.libvlc_video_set_format_callbacks(player, format, cleanup)
+        library.libvlc_video_set_callbacks(player, video.lock, null, video.display, null)
+        library.libvlc_video_set_format_callbacks(player, video.format, video.cleanup)
         core = instance
         handle = player
         vlc = library
@@ -217,7 +167,7 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
             val library = connect()
             val player = requireNotNull(handle)
             val instance = requireNotNull(core)
-            val address = clip.address ?: sample.absolutePath
+            val address = clip.address ?: sample().absolutePath
             val media = if (isStream(address)) library.libvlc_media_new_location(instance, address)
             else library.libvlc_media_new_path(instance, address)
             if (media == null) error("无法打开文件。")
@@ -233,10 +183,17 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
                 library.libvlc_media_release(media)
             }
             startup = true
-            if (library.libvlc_media_player_play(player) != 0) issue = playIssue()
-        } catch (_: LinkageError) {
+            val result = library.libvlc_media_player_play(player)
+            store.diagnostics.record(DiagnosticEvent.MEDIA_OPEN, result)
+            if (result != 0) issue = playIssue()
+        } catch (error: MissingVlcRuntime) {
+            store.diagnostics.record(DiagnosticEvent.NATIVE_LOAD, error = error)
+            issue = "请安装 VLC x64，或用 DOTPLAYER_VLC_DIR 指定播放运行库。"
+        } catch (error: LinkageError) {
+            store.diagnostics.record(DiagnosticEvent.NATIVE_LOAD, error = error)
             issue = "无法加载 libVLC 运行库。"
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            store.diagnostics.record(DiagnosticEvent.MEDIA_ERROR, error = error)
             issue = "无法打开视频或启动 libVLC。"
         }
     }
@@ -252,6 +209,7 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
     }
 
     override fun seek(position: Long) {
+        resume.cancel()
         val library = vlc ?: return
         val player = handle ?: return
         if (library.libvlc_media_player_is_seekable(player) != 0) library.libvlc_media_player_set_time(player, position)
@@ -282,6 +240,8 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
 
     private fun playIssue(): String = if (isDisc) "无法播放此 ISO，请确认镜像内含可播放的 DVD 或蓝光视频。"
         else "无法播放这个媒体。"
+
+    fun engineVersion(): String? = vlc?.libvlc_get_version()?.substringBefore(' ')
 
     override fun options(): PlaybackOptions {
         val library = vlc ?: return PlaybackOptions()
@@ -404,8 +364,7 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
             vlc?.libvlc_media_player_stop(player)
             vlc?.libvlc_media_player_set_media(player, null)
         }
-        bitmap.value = null
-        lastFrameAt = 0L
+        video.reset()
     }
 
     @Composable
@@ -421,6 +380,7 @@ internal class DesktopDemoPlayer(private val sample: File, private val store: De
         handle = null
         core = null
         vlc = null
+        video.close()
     }
 }
 

@@ -5,13 +5,20 @@ import android.net.Uri
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.*
-import com.dotplayer.demo.FilmTrackSettings
-import com.dotplayer.demo.TrackMemory
+import com.dotplayer.demo.SmbLocation
+import com.dotplayer.demo.SmbLogin
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+import java.security.GeneralSecurityException
+import java.security.ProviderException
 import java.io.IOException
 
 @Entity(tableName = "media")
@@ -26,14 +33,15 @@ data class StoredMedia(
     val quality: String,
 ) {
     fun toItem() = MediaItem(
-        id, title, MediaKind.valueOf(kind), format, sizeBytes, lengthMs, addedAt, quality,
+        id, title, MediaKind.entries.firstOrNull { it.name == kind } ?: mediaKind(null, title) ?: MediaKind.Video,
+        format, sizeBytes, lengthMs, addedAt, quality,
         artwork = if (id == sampleId) R.drawable.mist else 0,
     )
 }
 
 private fun MediaItem.stored() = StoredMedia(id, title, kind.name, format, sizeBytes, lengthMs, addedAt, quality)
 
-@Entity(tableName = "history", foreignKeys = [ForeignKey(
+@Entity(tableName = "history", indices = [Index("playedAt")], foreignKeys = [ForeignKey(
     entity = StoredMedia::class, parentColumns = ["id"], childColumns = ["mediaId"], onDelete = ForeignKey.CASCADE,
 )])
 data class HistoryEntry(@PrimaryKey val mediaId: String, val positionMs: Long, val playedAt: Long)
@@ -86,6 +94,12 @@ interface PlayerDao {
     fun history(): Flow<List<RecentMedia>>
 
     @Query("SELECT positionMs FROM history WHERE mediaId = :id") suspend fun position(id: String): Long?
+    @Query("DELETE FROM history WHERE mediaId IN (SELECT mediaId FROM history ORDER BY playedAt DESC, mediaId LIMIT -1 OFFSET :limit)")
+    suspend fun pruneHistory(limit: Int): Int
+    @Query("""DELETE FROM media WHERE id NOT IN (SELECT mediaId FROM history)
+        AND id NOT IN (SELECT mediaId FROM favorites) AND id NOT IN (SELECT mediaId FROM playlist_items)
+        AND id NOT IN (SELECT mediaId FROM session_queue)""")
+    suspend fun pruneUnusedMedia()
     @Query("SELECT m.* FROM media m JOIN favorites f ON f.mediaId = m.id ORDER BY f.savedAt DESC") fun favorites(): Flow<List<StoredMedia>>
     @Query("SELECT EXISTS(SELECT 1 FROM favorites WHERE mediaId = :id)") suspend fun isFavorite(id: String): Boolean
     @Query("DELETE FROM favorites WHERE mediaId = :id") suspend fun removeFavorite(id: String)
@@ -115,19 +129,22 @@ interface PlayerDao {
 
 @Database(
     entities = [StoredMedia::class, HistoryEntry::class, FavoriteEntry::class, SavedFolder::class,
-        Playlist::class, PlaylistItem::class, SessionQueueEntry::class, StreamEntry::class],
-    version = 1,
+        Playlist::class, PlaylistItem::class, SessionQueueEntry::class, StreamEntry::class, TrackPreference::class],
+    version = 2,
+    autoMigrations = [AutoMigration(from = 1, to = 2)],
     exportSchema = true,
 )
 abstract class PlayerDatabase : RoomDatabase() {
     abstract fun playerDao(): PlayerDao
+    abstract fun trackPreferences(): TrackPreferenceDao
 }
 
-private val Context.dotSettings by preferencesDataStore("dotplayer-settings")
+private val Context.dotSettings by preferencesDataStore("dotplayer-settings", produceMigrations = { listOf(TmdbCredentials) })
 
 class PlayerStore(private val context: Context, private val database: PlayerDatabase) {
     private val dao = database.playerDao()
     private val settingsFile = context.dotSettings
+    internal val tracks = TrackPreferences(database, settingsFile)
 
     private val themeKey = stringPreferencesKey("theme")
     private val resumeKey = booleanPreferencesKey("resume")
@@ -140,11 +157,10 @@ class PlayerStore(private val context: Context, private val database: PlayerData
     private val rateKey = floatPreferencesKey("rate")
     private val encodingKey = stringPreferencesKey("subtitle-encoding")
     private val subtitleSizeKey = intPreferencesKey("subtitle-size")
+    private val diagnosticsKey = booleanPreferencesKey("diagnostics")
     private val filmRootKey = stringPreferencesKey("film-library-root")
     private val filmRootTitleKey = stringPreferencesKey("film-library-title")
-    private val tmdbDefaultKey = stringPreferencesKey("tmdb-default-token")
-    private val tmdbOverrideKey = stringPreferencesKey("tmdb-token-override")
-    private val trackMemoryKey = stringPreferencesKey("playback-track-memory")
+    private val filmSourcesKey = stringPreferencesKey("film-library-sources")
 
     private val preferences = settingsFile.data.catch { error ->
         if (error is IOException) emit(emptyPreferences()) else throw error
@@ -158,13 +174,15 @@ class PlayerStore(private val context: Context, private val database: PlayerData
             decode = DecodeMode.entries.firstOrNull { it.name == p[decodeKey] } ?: DecodeMode.Auto,
             rate = p[rateKey]?.takeIf { it in speedOptions } ?: 1f, encoding = p[encodingKey] ?: "UTF-8",
             subtitleSize = p[subtitleSizeKey] ?: 16,
+            diagnostics = p[diagnosticsKey] ?: false,
         )
     }
     val filmLibrarySettings = preferences.map { data ->
-        val root = data[filmRootKey]?.let { MediaFolder(it, data[filmRootTitleKey] ?: "影音库") }
-        val defaultToken = data[tmdbDefaultKey].orEmpty()
-        val override = data[tmdbOverrideKey]
-        FilmLibrarySettings(root, override ?: defaultToken, defaultToken.isNotEmpty() && override != null)
+        withContext(Dispatchers.IO) {
+            val defaultToken = TmdbCredentials.default(data)
+            val override = TmdbCredentials.override(data)
+            FilmLibrarySettings(filmRoots(data), override ?: defaultToken, defaultToken.isNotEmpty() && override != null)
+        }
     }.distinctUntilChanged()
     val recent = dao.history()
     val favorites = dao.favorites().map { items -> items.map(StoredMedia::toItem) }
@@ -186,26 +204,79 @@ class PlayerStore(private val context: Context, private val database: PlayerData
     val rateSetting = SettingsKey(rateKey)
     val encodingSetting = SettingsKey(encodingKey)
     val subtitleSizeSetting = SettingsKey(subtitleSizeKey)
+    val diagnosticsSetting = SettingsKey(diagnosticsKey)
 
     suspend fun updateTheme(mode: ThemeMode) = set(SettingsKey(themeKey), mode.name)
     suspend fun updateDecode(mode: DecodeMode) = set(SettingsKey(decodeKey), mode.name)
     suspend fun setDefaultTmdbToken(token: String) = settingsFile.edit {
-        it[tmdbDefaultKey] = token
-        it.remove(tmdbOverrideKey)
+        TmdbCredentials.writeDefault(it, token)
     }
-    suspend fun setTmdbToken(token: String) = settingsFile.edit { it[tmdbOverrideKey] = token }
-    suspend fun useDefaultTmdbToken() = settingsFile.edit { it.remove(tmdbOverrideKey) }
+    suspend fun setTmdbToken(token: String) = settingsFile.edit { TmdbCredentials.writeOverride(it, token) }
+    suspend fun useDefaultTmdbToken() = settingsFile.edit { TmdbCredentials.clearOverride(it) }
 
-    suspend fun setFilmRoot(folder: MediaFolder) = settingsFile.edit {
-        it[filmRootKey] = folder.treeId
-        it[filmRootTitleKey] = folder.title
-    }
-
-    suspend fun clearFilmRoot(id: String) = settingsFile.edit {
-        if (it[filmRootKey] == id) {
-            it.remove(filmRootKey)
-            it.remove(filmRootTitleKey)
+    internal suspend fun addFilmRoot(folder: MediaFolder, login: SmbLogin? = null) {
+        val smb = Uri.parse(folder.id).smbLocation()
+        val protectedLogin = if (smb != null && login != null) withContext(Dispatchers.IO) {
+            protectSmbCredentials { SmbAccountEncryption.encrypt(smb.shareKey, login) }
+        } else null
+        settingsFile.edit { data ->
+            val roots = filmRoots(data)
+            writeFilmRoots(data, if (roots.any { it.id == folder.id }) {
+                roots.map { if (it.id == folder.id) folder else it }
+            } else roots + folder)
+            if (smb != null && protectedLogin != null) data[smbAccountKey(smb)] = protectedLogin
         }
+    }
+
+    internal suspend fun clearFilmRoot(id: String) = settingsFile.edit { data ->
+        val roots = filmRoots(data)
+        val remaining = roots.filterNot { it.id == id }
+        if (remaining == roots) return@edit
+        writeFilmRoots(data, remaining)
+        val smb = Uri.parse(id).smbLocation()
+        if (smb != null && remaining.none { Uri.parse(it.id).smbLocation()?.shareKey == smb.shareKey }) {
+            data.remove(smbAccountKey(smb))
+        }
+    }
+
+    internal suspend fun smbLogin(location: SmbLocation): SmbLogin? {
+        val stored = preferences.first()[smbAccountKey(location)] ?: return null
+        return withContext(Dispatchers.IO) {
+            protectSmbCredentials { SmbAccountEncryption.decrypt(location.shareKey, stored) }
+        }
+    }
+
+    private fun smbAccountKey(location: SmbLocation) = stringPreferencesKey("film-smb:${location.shareKey}")
+
+    private fun filmRoots(data: Preferences): List<MediaFolder> {
+        val saved = data[filmSourcesKey]
+        if (saved == null) return data[filmRootKey]?.let { listOf(MediaFolder(it, data[filmRootTitleKey] ?: "影音库")) }.orEmpty()
+        val array = try { JSONArray(saved) } catch (_: JSONException) { return emptyList() }
+        return (0 until array.length()).mapNotNull { index ->
+            val row = array.optJSONObject(index) ?: return@mapNotNull null
+            val id = row.optString("id").takeIf(String::isNotBlank) ?: return@mapNotNull null
+            MediaFolder(id, row.optString("title").ifBlank { "影音库" })
+        }.distinctBy { it.id }
+    }
+
+    private fun writeFilmRoots(data: MutablePreferences, roots: List<MediaFolder>) {
+        data[filmSourcesKey] = JSONArray().apply {
+            roots.forEach { put(JSONObject().put("id", it.id).put("title", it.title)) }
+        }.toString()
+        data.remove(filmRootKey)
+        data.remove(filmRootTitleKey)
+    }
+
+    private fun <T> protectSmbCredentials(action: () -> T): T = try {
+        action()
+    } catch (error: GeneralSecurityException) {
+        throw IOException("无法访问 SMB 凭据，请重新填写账号和密码。", error)
+    } catch (error: ProviderException) {
+        throw IOException("系统暂时无法访问 SMB 凭据。", error)
+    } catch (error: IllegalArgumentException) {
+        throw IOException("无法读取 SMB 凭据，请重新填写账号和密码。", error)
+    } catch (error: JSONException) {
+        throw IOException("无法读取 SMB 凭据，请重新填写账号和密码。", error)
     }
 
     suspend fun filmMatches(groups: List<FilmGroup>): Map<String, String> {
@@ -219,15 +290,6 @@ class PlayerStore(private val context: Context, private val database: PlayerData
 
     private fun matchKey(id: String) = stringPreferencesKey("film-match-" + filmStorageKey(id))
 
-    suspend fun trackMemory(): TrackMemory = TrackMemory.decode(preferences.first()[trackMemoryKey])
-
-    suspend fun rememberTracks(id: String, change: (FilmTrackSettings) -> FilmTrackSettings) {
-        settingsFile.edit { settings ->
-            val memory = TrackMemory.decode(settings[trackMemoryKey])
-            settings[trackMemoryKey] = memory.remember(id, change).encode()
-        }
-    }
-
     suspend fun position(id: String) = dao.position(id) ?: 0L
 
     suspend fun rememberPlayback(item: MediaItem, position: Long, duration: Long) {
@@ -235,6 +297,7 @@ class PlayerStore(private val context: Context, private val database: PlayerData
         database.withTransaction {
             dao.putMedia(item.copy(lengthMs = duration.takeIf { it > 0 } ?: item.lengthMs).stored())
             dao.putHistory(HistoryEntry(item.id, position, System.currentTimeMillis()))
+            if (dao.pruneHistory(1_000) > 0) dao.pruneUnusedMedia()
         }
     }
 

@@ -54,10 +54,18 @@ import androidx.compose.ui.unit.sp
 import android.content.Intent
 import android.net.Uri
 import androidx.core.net.toUri
+import com.dotplayer.demo.LibrarySource
+import com.dotplayer.demo.LibrarySourcesDialog
+import com.dotplayer.demo.LicenseDocument
+import com.dotplayer.demo.resources.Res
+import com.dotplayer.demo.resources.about_dotplayer
+import com.dotplayer.demo.resources.diagnostics
+import com.dotplayer.demo.resources.open_source_notices
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.jetbrains.compose.resources.stringResource
 
-private enum class CatalogPanel { Search, Sort, Stream, CreatePlaylist, Decode, Speed, Encoding, SubtitleSize, Tmdb, About }
+private enum class CatalogPanel { Search, Sort, Stream, CreatePlaylist, Decode, Speed, Encoding, SubtitleSize, Tmdb, About, LibrarySources }
 private const val sourceUrl = "https://code.videolan.org/videolan/libvlcjni"
 
 @Composable
@@ -79,14 +87,17 @@ fun CatalogScreen(
         if (uri != null) model.chooseFilmLibrary(uri)
     }
     val permissionPicker = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        model.refresh()
+        model.refresh(force = true)
+    }
+    val diagnosticPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) model.exportDiagnostics(uri)
     }
     val openFile = {
         filePicker.launch(arrayOf("video/*", "audio/*", "application/octet-stream", "application/x-matroska", *isoMimeTypes.toTypedArray()))
     }
     val openFolder = { folderPicker.launch(null) }
     val requestLibrary: (MediaKind) -> Unit = { permissionPicker.launch(model.library.permissions(it)) }
-    val chooseFilmFolder = { filmFolderPicker.launch(model.filmWall.root?.let { Uri.parse(it.treeId) }) }
+    val chooseFilmFolder = { panel = CatalogPanel.LibrarySources }
     val backVisible = model.openedFolder != null || model.showFavorites || model.showHistory || model.playlist != null
     BackHandler(enabled = backVisible || model.page != Page.Home, onBack = model::back)
 
@@ -128,7 +139,7 @@ fun CatalogScreen(
                     { playlistTarget = null; panel = CatalogPanel.CreatePlaylist },
                 )
                 Page.Folders -> FolderScreen(model, openFolder, { options = it })
-                Page.Settings -> SettingsScreen(model) { panel = it }
+                Page.Settings -> SettingsScreen(model, { diagnosticPicker.launch("dotplayer-diagnostics.txt") }) { panel = it }
             }
         }
         if (model.playback.media != null) OngoingPlayback(model)
@@ -145,6 +156,24 @@ fun CatalogScreen(
         CatalogPanel.CreatePlaylist -> NewPlaylistSheet(model, playlistTarget, dismiss)
         CatalogPanel.About -> AboutSheet(dismiss)
         CatalogPanel.Tmdb -> TmdbSettingsSheet(model, dismiss)
+        CatalogPanel.LibrarySources -> LibrarySourcesDialog(
+            sources = remember(model.filmWall.roots) {
+                model.filmWall.roots.map { root ->
+                    val uri = Uri.parse(root.id)
+                    LibrarySource(root.id, root.title, uri.smbLocation()?.displayAddress
+                        ?: uri.lastPathSegment ?: root.title)
+                }
+            },
+            accountHint = "允许访客读取时可留空",
+            dismiss = dismiss,
+            addLocal = {
+                val initial = model.filmWall.roots.asReversed().map { Uri.parse(it.id) }
+                    .firstOrNull { it.scheme == "content" }
+                filmFolderPicker.launch(initial)
+            },
+            addSmb = model::addSmbLibrary,
+            remove = model::removeFilmLibrary,
+        )
         CatalogPanel.Decode -> PlayerSheet("解码方式", dismiss) {
             DecodeMode.entries.forEach { mode -> SheetOption(mode.title, model.settings.decode == mode) { model.chooseDecode(mode); dismiss() } }
         }
@@ -191,7 +220,7 @@ private fun HomeScreen(
     val last = model.history.firstOrNull { it.positionMs > 0 && it.media.kind == MediaKind.Video.name }
     val feature = last?.media?.toItem() ?: sampleMedia
     val position = model.lastPosition(feature)
-    val recent = (model.shelf.videos + model.shelf.audio).sortedByDescending { it.addedAt }.take(8)
+    val recent = remember(model.shelf) { (model.shelf.videos + model.shelf.audio).sortedByDescending { it.addedAt }.take(8) }
     LazyVerticalGrid(
         columns = GridCells.Fixed(columns + 1), modifier = Modifier.fillMaxSize(), contentPadding = ContentPadding,
         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -303,12 +332,13 @@ private fun LibraryScreen(
     val listMode = model.listView || lists || model.showHistory || groups
     val media = when {
         model.showFavorites -> model.favorites
-        model.showHistory -> model.history.map { it.media.toItem() }
+        model.showHistory -> remember(model.history) { model.history.map { it.media.toItem() } }
         model.playlist != null -> model.playlistItems
         kind == MediaKind.Audio -> model.shelf.audio
         else -> model.shelf.videos
     }
-    val sorted = if (model.playlist != null || model.showHistory) media else model.sortItems(media)
+    val sorted = if (model.playlist != null || model.showHistory) media
+        else remember(media, model.sort) { model.sortItems(media) }
     val colors = cinema
     var selecting by remember(model.libraryTab, model.showFavorites, model.showHistory, model.playlist) { mutableStateOf(false) }
     var selected by remember(model.libraryTab, model.showFavorites, model.showHistory, model.playlist) { mutableStateOf(emptySet<String>()) }
@@ -478,7 +508,7 @@ private fun FolderScreen(model: PlayerViewModel, onFolder: () -> Unit, onOptions
 }
 
 @Composable
-private fun SettingsScreen(model: PlayerViewModel, open: (CatalogPanel) -> Unit) {
+private fun SettingsScreen(model: PlayerViewModel, exportDiagnostics: () -> Unit, open: (CatalogPanel) -> Unit) {
     val colors = cinema
     val settings = model.settings
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(ContentPadding)) {
@@ -527,7 +557,11 @@ private fun SettingsScreen(model: PlayerViewModel, open: (CatalogPanel) -> Unit)
             OpenRow("subtitles", "字幕字号", "应用于下一次打开的文本字幕") { open(CatalogPanel.SubtitleSize) }
         }
         Spacer(Modifier.height(12.dp))
-        OpenRow("movie", "关于 dotplayer", "版本与开源许可证") { open(CatalogPanel.About) }
+        PreferenceRow("settings", stringResource(Res.string.diagnostics), "在本机记录播放事件和错误类型", settings.diagnostics) {
+            model.changeSetting(model.store.diagnosticsSetting, it)
+        }
+        OpenRow("folder_open", "导出诊断日志", "保存到所选文件", exportDiagnostics)
+        OpenRow("movie", stringResource(Res.string.about_dotplayer), stringResource(Res.string.open_source_notices)) { open(CatalogPanel.About) }
     }
 }
 
@@ -535,11 +569,16 @@ private fun SettingsScreen(model: PlayerViewModel, open: (CatalogPanel) -> Unit)
 private fun SearchSheet(model: PlayerViewModel, dismiss: () -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     val requester = remember { FocusRequester() }
-    val pool = (model.shelf.videos + model.shelf.audio + model.history.map { it.media.toItem() } +
-        model.favorites + model.folderContents.media + model.playlistItems + sampleMedia).distinctBy(MediaItem::id)
-    val results = pool.filter {
-        it.title.contains(query.trim(), ignoreCase = true) || it.format.contains(query.trim(), ignoreCase = true)
-    }.take(80)
+    val pool = remember(model.shelf, model.history, model.favorites, model.folderContents, model.playlistItems) {
+        (model.shelf.videos + model.shelf.audio + model.history.map { it.media.toItem() } +
+            model.favorites + model.folderContents.media + model.playlistItems + sampleMedia).distinctBy(MediaItem::id)
+    }
+    val search = query.trim()
+    val results = remember(pool, search) {
+        pool.asSequence().filter {
+            it.title.contains(search, ignoreCase = true) || it.format.contains(search, ignoreCase = true)
+        }.take(80).toList()
+    }
     PlayerSheet("搜索媒体", dismiss) {
         OutlinedTextField(query, { query = it }, singleLine = true, modifier = Modifier.fillMaxWidth().focusRequester(requester),
             label = { Text("文件名或格式") }, leadingIcon = { Glyph("search", cinema.muted, 20.sp) })
@@ -614,19 +653,20 @@ private fun MediaActions(model: PlayerViewModel, item: MediaItem, onDismiss: () 
 @Composable
 private fun AboutSheet(dismiss: () -> Unit) {
     val context = LocalContext.current
-    var license by remember { mutableStateOf(false) }
+    var license by remember { mutableStateOf<LicenseDocument?>(null) }
     val licenseText by produceState("", license) {
-        if (license) value = withContext(Dispatchers.IO) {
-            context.assets.open("licenses/LICENSE-libVLC-LGPL-2.1.txt").bufferedReader().use { it.readText() }
-        }
+        value = license?.text().orEmpty()
     }
-    PlayerSheet(if (license) "LGPL 2.1" else "dotplayer", dismiss) {
-        if (license) {
+    PlayerSheet(license?.title ?: stringResource(Res.string.about_dotplayer), dismiss) {
+        if (license != null) {
+            SheetOption("返回关于", false) { license = null }
             Text(licenseText, fontSize = 13.sp, lineHeight = 19.sp, modifier = Modifier.padding(8.dp))
         } else {
             Text("dotplayer ${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.Bold, modifier = Modifier.padding(9.dp))
-            Text("libVLC 3.7.8 · LGPL 2.1", color = cinema.muted, modifier = Modifier.padding(horizontal = 9.dp))
-            SheetOption("阅读 libVLC 许可证", false) { license = true }
+            Text("libVLC ${BuildConfig.LIBVLC_VERSION}", color = cinema.muted, modifier = Modifier.padding(horizontal = 9.dp))
+            listOf(LicenseDocument.Project, LicenseDocument.LibVlc, LicenseDocument.Inter, LicenseDocument.MaterialSymbols).forEach { document ->
+                SheetOption(document.title, false) { license = document }
+            }
             SheetOption("查看 VideoLAN 源码", false) {
                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(sourceUrl))) }
             }

@@ -28,6 +28,7 @@ data class PlayerSettings(
     val rate: Float = 1f,
     val encoding: String = "UTF-8",
     val subtitleSize: Int = 16,
+    val diagnostics: Boolean = false,
 )
 
 data class MediaItem(
@@ -43,6 +44,7 @@ data class MediaItem(
 ) {
     val uri: Uri get() = Uri.parse(id)
     val isNetwork: Boolean get() = uri.scheme in streamSchemes
+    val isSmb: Boolean get() = uri.scheme == "smb"
     val isSample: Boolean get() = id == sampleId
     val isDiscImage: Boolean get() = format == "ISO"
     val info: String
@@ -56,7 +58,7 @@ data class Chapter(val index: Int, val title: String, val timeMs: Long)
 
 val streamSchemes = setOf("http", "https", "rtsp", "rtsps", "rtmp", "rtmps")
 val isoMimeTypes = setOf("application/x-iso9660-image", "application/x-iso-image", "application/x-cd-image")
-const val sampleId = "android.resource://com.dotplayer.app/raw/mountain_preview"
+const val sampleId = "android.resource://${BuildConfig.APPLICATION_ID}/raw/mountain_preview"
 val sampleMedia = MediaItem(sampleId, "雾海之上", MediaKind.Video, "MP4", lengthMs = 8_000, quality = "480p", artwork = R.drawable.mist)
 val speedOptions = listOf(.25f, .5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f)
 

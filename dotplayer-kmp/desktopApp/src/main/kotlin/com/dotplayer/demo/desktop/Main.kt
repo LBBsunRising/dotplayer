@@ -5,9 +5,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -20,18 +23,24 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.*
 import com.dotplayer.catalog.tmdbReadToken
+import com.dotplayer.catalog.DiagnosticEvent
 import com.dotplayer.demo.*
 import com.dotplayer.demo.resources.Res
 import com.dotplayer.demo.resources.dotplayer_logo
+import com.dotplayer.demo.resources.about_dotplayer
+import com.dotplayer.demo.resources.diagnostics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.compose.resources.painterResource
+import org.jetbrains.compose.resources.stringResource
+import java.awt.Desktop
 import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
 import java.io.File
@@ -42,9 +51,11 @@ import javax.swing.SwingUtilities
 import javax.swing.TransferHandler
 
 fun main(args: Array<String>) {
-    val sample = Files.createTempFile("dotplayer-mountain-", ".mp4").toFile().apply {
-        deleteOnExit()
-        writeBytes(runBlocking { Res.readBytes("files/mountain_preview.mp4") })
+    val sample by lazy {
+        Files.createTempFile("dotplayer-mountain-", ".mp4").toFile().apply {
+            deleteOnExit()
+            writeBytes(runBlocking { Res.readBytes("files/mountain_preview.mp4") })
+        }
     }
     val screen = Toolkit.getDefaultToolkit().screenSize
     application {
@@ -52,7 +63,7 @@ fun main(args: Array<String>) {
         val state = remember { DemoState().also(store::restore) }
         val scope = rememberCoroutineScope()
         val catalog = remember { DesktopCatalog(scope, state, store) }
-        val player = remember { DesktopDemoPlayer(sample, store) }
+        val player = remember { DesktopDemoPlayer({ sample }, store) }
         val playback = remember { DesktopPlayback(state, player, store, catalog::persist) }
         var dialog by remember { mutableStateOf<DesktopDialog?>(null) }
         var issue by remember { mutableStateOf<String?>(null) }
@@ -75,6 +86,7 @@ fun main(args: Array<String>) {
             else state.message = "请选择可播放的媒体文件。"
         }
         LaunchedEffect(catalog, player) {
+            prepareTrackLanguages()
             catalog.refresh()
             if (args.isNotEmpty()) openFiles(args.map(::File))
         }
@@ -115,13 +127,16 @@ fun main(args: Array<String>) {
                 pickingFile = true
                 scope.launch {
                     val files = try {
-                        pickWindowsFiles(window, mode, store.root, store.directory)
+                        val localDirectory = store.roots.lastOrNull { it.smbLocation() == null }
+                        pickWindowsFiles(window, mode, localDirectory, store.directory)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
-                    } catch (_: RuntimeException) {
+                    } catch (error: RuntimeException) {
+                        store.diagnostics.record(DiagnosticEvent.WINDOWS_PICKER, error = error)
                         issue = "无法打开 Windows 文件选择器，请重试。"
                         emptyList()
-                    } catch (_: LinkageError) {
+                    } catch (error: LinkageError) {
+                        store.diagnostics.record(DiagnosticEvent.WINDOWS_PICKER, error = error)
                         issue = "当前系统无法加载 Windows 文件选择器。"
                         emptyList()
                     } finally {
@@ -141,9 +156,7 @@ fun main(args: Array<String>) {
                 player = player,
                 wall = WallActions(
                     openFile = { pick(WindowsPicker.Media, openFiles) },
-                    openFolder = {
-                        pick(WindowsPicker.Library) { files -> files.singleOrNull()?.let(catalog::select) }
-                    },
+                    openFolder = { dialog = DesktopDialog.LibrarySources },
                     openStream = { dialog = DesktopDialog.Stream },
                     openTmdb = { dialog = DesktopDialog.Tmdb },
                     refresh = { catalog.refresh(force = true) },
@@ -166,9 +179,25 @@ fun main(args: Array<String>) {
                 persist = catalog::persist,
                 fullScreen = toggleFullScreen,
                 isFullScreen = windowState.placement == WindowPlacement.Fullscreen,
-                settings = { DesktopSettings(store, state.hasTmdbToken, catalog::persist) { dialog = DesktopDialog.Tmdb } },
+                settings = {
+                    DesktopSettings(
+                        store, state.hasTmdbToken, catalog::persist,
+                        configure = { dialog = DesktopDialog.Tmdb },
+                        about = { dialog = DesktopDialog.About },
+                    )
+                },
                 dialog = {
                     when (dialog) {
+                        DesktopDialog.LibrarySources -> LibrarySourcesDialog(
+                            sources = store.roots.map { folder ->
+                                LibrarySource(folder.sourceKey(), folder.displayName(), folder.absolutePath)
+                            },
+                            accountHint = "留空时使用 Windows 的现有凭据",
+                            dismiss = { dialog = null },
+                            addLocal = { pick(WindowsPicker.Library, catalog::addFolders) },
+                            addSmb = catalog::addSmb,
+                            remove = { catalog.removeFolder(it) },
+                        )
                         DesktopDialog.Stream -> StreamDialog(
                             dismiss = { dialog = null },
                             play = { clip -> dialog = null; playback.play(listOf(clip), 0) },
@@ -180,6 +209,10 @@ fun main(args: Array<String>) {
                             },
                             dismiss = { dialog = null },
                             changed = { catalog.tokenChanged(); dialog = null },
+                        )
+                        DesktopDialog.About -> DesktopAboutDialog(
+                            store, player.engineVersion(), catalog::persist,
+                            dismiss = { dialog = null }, unavailable = { issue = "无法打开本机数据目录。" },
                         )
                         null -> Unit
                     }
@@ -195,10 +228,12 @@ fun main(args: Array<String>) {
     }
 }
 
-private enum class DesktopDialog { Tmdb, Stream }
+private enum class DesktopDialog { Tmdb, Stream, LibrarySources, About }
 
 @Composable
-private fun DesktopSettings(store: DesktopStore, hasToken: Boolean, persist: () -> Unit, configure: () -> Unit) {
+private fun DesktopSettings(
+    store: DesktopStore, hasToken: Boolean, persist: () -> Unit, configure: () -> Unit, about: () -> Unit,
+) {
     var resume by remember { mutableStateOf(store.resume) }
     var software by remember { mutableStateOf(store.softwareDecode) }
     var rate by remember { mutableStateOf(store.rate) }
@@ -227,7 +262,59 @@ private fun DesktopSettings(store: DesktopStore, hasToken: Boolean, persist: () 
                 FilterChip(rate == choice, { rate = choice; store.rate = choice; persist() }, { Text("${choice}×") })
             }
         }
+        TextButton(onClick = about) { Text(stringResource(Res.string.about_dotplayer)) }
     }
+}
+
+@Composable
+private fun DesktopAboutDialog(
+    store: DesktopStore, engine: String?, persist: () -> Unit, dismiss: () -> Unit, unavailable: () -> Unit,
+) {
+    var license by remember { mutableStateOf<LicenseDocument?>(null) }
+    var logging by remember { mutableStateOf(store.diagnostics.enabled) }
+    val uriHandler = LocalUriHandler.current
+    val content by produceState("", license) { value = license?.text().orEmpty() }
+    val version = DesktopStore::class.java.`package`.implementationVersion.orEmpty()
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(license?.title ?: stringResource(Res.string.about_dotplayer)) },
+        text = {
+            Column(
+                Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (license != null) {
+                    Text(content, fontSize = 13.sp)
+                } else {
+                    Text("dotplayer $version", fontWeight = FontWeight.SemiBold)
+                    Text(engine?.let { "libVLC $it" } ?: "libVLC · 打开媒体后显示运行库版本")
+                    LicenseDocument.entries.forEach { document ->
+                        TextButton(onClick = { license = document }) { Text(document.title) }
+                    }
+                    TextButton(onClick = { uriHandler.openUri("https://www.videolan.org/vlc/download-sources.html") }) {
+                        Text("查看 VideoLAN 源码")
+                    }
+                    HorizontalDivider()
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(stringResource(Res.string.diagnostics), Modifier.weight(1f))
+                        Switch(logging, {
+                            logging = it
+                            store.diagnostics.enabled = it
+                            persist()
+                        })
+                    }
+                    TextButton(onClick = {
+                        runCatching { Desktop.getDesktop().open(store.directory) }.onFailure { unavailable() }
+                    }) { Text("打开本机数据目录") }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { if (license == null) dismiss() else license = null }) {
+                Text(if (license == null) "关闭" else "返回关于")
+            }
+        },
+    )
 }
 
 @Composable

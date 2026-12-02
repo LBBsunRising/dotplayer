@@ -1,5 +1,7 @@
 package com.dotplayer.app
 
+import android.net.Uri
+import android.provider.DocumentsContract
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -7,7 +9,7 @@ import com.dotplayer.catalog.locateMedia
 import java.util.Locale
 
 data class FilmLibrarySettings(
-    val root: MediaFolder? = null,
+    val roots: List<MediaFolder> = emptyList(),
     val tmdbToken: String = "",
     val canRestoreDefault: Boolean = false,
 )
@@ -33,7 +35,7 @@ data class FilmWallItem(
 )
 
 data class FilmWallState(
-    val root: MediaFolder? = null,
+    val roots: List<MediaFolder> = emptyList(),
     val items: List<FilmWallItem> = emptyList(),
     val scanning: Boolean = false,
     val pending: Int = 0,
@@ -51,27 +53,36 @@ private fun locateFilm(item: MediaItem, path: List<String>): LocatedFilm {
     return LocatedFilm(position.groupKey, position.lookup, FilmFile(item, position.season, position.episode))
 }
 
-suspend fun AndroidLibrary.indexFilmFolder(root: MediaFolder): FilmIndex = withContext(Dispatchers.IO) {
+internal suspend fun AndroidLibrary.indexFilmFolders(
+    roots: List<MediaFolder>,
+    browseSmb: suspend (MediaFolder) -> FolderSnapshot,
+): FilmIndex = withContext(Dispatchers.IO) {
     val seenFolders = mutableSetOf<String>()
     val seenMedia = mutableSetOf<String>()
     val located = mutableListOf<LocatedFilm>()
     val pending = ArrayDeque<Pair<MediaFolder, List<String>>>()
-    pending.addLast(root to listOf(root.title))
-    var unreadable = false
-    while (pending.isNotEmpty()) {
-        ensureActive()
-        val (folder, names) = pending.removeFirst()
-        if (!seenFolders.add(folder.id)) continue
-        val current = browse(folder)
-        if (current.error != null) {
-            if (folder.id == root.id) return@withContext FilmIndex(emptyList(), current.error)
-            unreadable = true
-            continue
-        }
-        for (child in current.children) pending.addLast(child to (names + child.title))
-        for (item in current.media) {
+    val unreadable = linkedSetOf<String>()
+    for (root in roots) {
+        pending.addLast(root to listOf(root.title))
+        val smb = Uri.parse(root.id).scheme == "smb"
+        while (pending.isNotEmpty()) {
             ensureActive()
-            if (item.kind == MediaKind.Video && seenMedia.add(item.id)) located.add(locateFilm(item, names))
+            val (folder, names) = pending.removeFirst()
+            val identity = documentIdentity(folder.id)
+            if (identity in seenFolders) continue
+            val current = if (smb) browseSmb(folder) else browse(folder)
+            if (current.error != null) {
+                unreadable.add(root.title)
+                continue
+            }
+            seenFolders.add(identity)
+            for (child in current.children) pending.addLast(child to (names + child.title))
+            for (item in current.media) {
+                ensureActive()
+                if (item.kind == MediaKind.Video && seenMedia.add(documentIdentity(item.id))) {
+                    located.add(locateFilm(item, names))
+                }
+            }
         }
     }
     val order = compareBy<FilmFile> { it.season ?: Int.MAX_VALUE }
@@ -82,5 +93,12 @@ suspend fun AndroidLibrary.indexFilmFolder(root: MediaFolder): FilmIndex = withC
         val lookup = entries.first().lookup.copy(imdbId = explicitId)
         FilmGroup(id, lookup, files)
     }.sortedBy { it.lookup.title.lowercase(Locale.ROOT) }
-    FilmIndex(groups, if (unreadable) "部分子目录暂不可访问。" else null)
+    FilmIndex(groups, unreadable.takeIf { it.isNotEmpty() }?.let { "部分目录暂不可读取 · ${it.joinToString("、")}" })
+}
+
+private fun documentIdentity(id: String): String {
+    val uri = Uri.parse(id)
+    if (uri.scheme != "content" || !DocumentsContract.isTreeUri(uri)) return id
+    val document = runCatching { DocumentsContract.getDocumentId(uri) }.getOrElse { DocumentsContract.getTreeDocumentId(uri) }
+    return "${uri.authority}/$document"
 }

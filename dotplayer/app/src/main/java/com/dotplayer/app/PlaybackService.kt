@@ -94,7 +94,12 @@ class PlaybackService : Service() {
         ContextCompat.registerReceiver(
             this, deviceReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_NOT_EXPORTED,
         )
-        scope.launch { app.store.settings.collect { controller.settings = it } }
+        scope.launch {
+            app.store.settings.collect {
+                controller.settings = it
+                app.diagnostics.enabled = it.diagnostics
+            }
+        }
         scope.launch {
             val saved = app.store.loadQueue()
             if (controller.state.value.queue.isEmpty()) controller.restoreQueue(saved)

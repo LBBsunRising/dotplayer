@@ -41,8 +41,8 @@ private val FilmPosterShape = RoundedCornerShape(10.dp)
 internal fun FilmWallHeader(model: PlayerViewModel, chooseFolder: () -> Unit, configure: () -> Unit) {
     val wall = model.filmWall
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        SectionHeading("影音墙", if (wall.root != null) "更换目录" else null, chooseFolder)
-        if (wall.root == null) {
+        SectionHeading("影音墙", if (wall.roots.isNotEmpty()) "管理目录" else null, chooseFolder)
+        if (wall.roots.isEmpty()) {
             Column(Modifier.fillMaxWidth().background(cinema.surface, CardShape).padding(16.dp)) {
                 Text("选择影音库目录", color = cinema.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 Text("扫描目录及子目录中的电影和剧集。", color = cinema.muted, fontSize = 13.sp,
@@ -52,7 +52,7 @@ internal fun FilmWallHeader(model: PlayerViewModel, chooseFolder: () -> Unit, co
             return
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(wall.root.title, modifier = Modifier.weight(1f), color = cinema.text,
+            Text(wall.roots.singleOrNull()?.title ?: "${wall.roots.size} 个目录", modifier = Modifier.weight(1f), color = cinema.text,
                 fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             TextButton(onClick = { model.refreshFilmWall(force = true) }, enabled = !wall.scanning && wall.pending == 0) {
                 Text("重新扫描")
@@ -156,7 +156,7 @@ internal fun FilmWallDetails(film: FilmWallItem, model: PlayerViewModel, close: 
                     Text(hint, color = cinema.muted, fontSize = 12.sp)
                 }
                 if (singleMovie) {
-                    Button(onClick = { playFile(0) }) { Text("播放本地文件") }
+                    Button(onClick = { playFile(0) }) { Text("播放影片") }
                 }
             }
         }
@@ -207,7 +207,7 @@ internal fun FilmWallDetails(film: FilmWallItem, model: PlayerViewModel, close: 
             }
         }
         if (!singleMovie) {
-            Text("本地文件", modifier = Modifier.padding(9.dp), color = cinema.text, fontWeight = FontWeight.SemiBold)
+            Text("影片文件", modifier = Modifier.padding(9.dp), color = cinema.text, fontWeight = FontWeight.SemiBold)
             val seriesId = info?.tmdbId?.takeIf { group.lookup.series }
             FilmFiles(files, seriesId, model, ::playFile)
         }

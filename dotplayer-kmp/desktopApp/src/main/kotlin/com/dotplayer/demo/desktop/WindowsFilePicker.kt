@@ -55,7 +55,7 @@ internal enum class WindowsPicker(
     val extensions: Set<String> = emptySet(),
 ) {
     Media("打开本地媒体", "打开", FOS_ALLOWMULTISELECT, "媒体文件", supportedMediaExtensions),
-    Library("选择影音库目录", "选择此文件夹", FOS_PICKFOLDERS),
+    Library("选择影音库目录", "添加所选文件夹", FOS_PICKFOLDERS or FOS_ALLOWMULTISELECT),
     Subtitle("加载外挂字幕", "加载", 0, "字幕文件", setOf("srt", "ass", "ssa", "vtt", "sub", "idx", "smi", "ttml")),
     TmdbConfig("导入 TMDB 默认配置", "导入", FOS_DONTADDTORECENT, "JSON 配置", setOf("json")),
 }

@@ -20,16 +20,16 @@ class CrossPlatformApplication : DotplayerApp() {
     override fun Catalog(model: PlayerViewModel) {
         CatalogScreen(model) { actions ->
             val wall = model.filmWall
-            val state = remember(wall.root?.id) { DemoState() }
+            val state = remember(wall.roots) { DemoState() }
             val watchProgress = remember(model.history, model.settings.resume) {
                 if (model.settings.resume) model.history.mapNotNull { entry ->
                     entry.takeIf { it.positionMs > 0 }?.let { WatchProgress(it.media.id, it.positionMs, it.media.lengthMs) }
                 } else emptyList()
             }
-            val folder = remember(wall.items, wall.root, model.favorites) {
+            val folder = remember(wall.items, wall.roots, model.favorites) {
                 val favorites = model.favorites.mapTo(hashSetOf()) { it.id }
-                wall.root?.let { root ->
-                    LibraryFolder(root.title, wall.items.map { entry ->
+                wall.roots.takeIf { it.isNotEmpty() }?.let { roots ->
+                    LibraryFolder(roots.singleOrNull()?.title ?: "${roots.size} 个目录", wall.items.map { entry ->
                         val group = entry.group
                         val details = entry.details
                         Film(
